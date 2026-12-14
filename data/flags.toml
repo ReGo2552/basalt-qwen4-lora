@@ -157,6 +157,9 @@ vision-external.doc = {binary = "serve", default = "off", text = "The server tak
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
+lora-root.flag = {value = "DIR", type = "string", models = ["qwen4exp"]}
+lora-root.help = "--serve: trusted absolute directory of local PEFT adapters for Qwen4-35B-A3B.\nOne running request; no conversation or prompt cache"
+lora-root.doc = {type = "absolute directory", default = "off", text = "Qwen4-35B-A3B. Allow runtime LoRA from trusted subdirectories only. One model, one GPU, one running request. Disables prompt and conversation reuse for all requests, including base."}
 prompt-cache.flag = {value = "N", type = "int", min = 0, default = 6}
 prompt-cache.help = "--serve: keep N conversation checkpoints between requests (default {default}, ~118 MB\nof RAM each; 0 = read every prompt from the start)"
 prompt-cache.doc = {type = "integer", default = "6", text = "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."}

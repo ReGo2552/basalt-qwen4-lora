@@ -1,4 +1,5 @@
 #include "arguments.hpp"
+#include "../serve/lora.hpp"
 #include "help.hpp"
 #include "tokens.hpp"
 
@@ -199,6 +200,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::trace_dir: diag.trace_dir = text; break;
     case Flag::stop_eos: o.stop_eos = true; break;
     case Flag::serve: o.serve = true; break;
+    case Flag::lora_root:
+        if (text.empty()) { basalt::log::error("basalt", "--lora-root needs an absolute directory"); return 2; }
+        o.lora_root = text;
+        break;
     case Flag::reproducible: o.reproducible = true; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;
@@ -317,6 +322,18 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         basalt::log::error("basalt", "%s", basalt::core::refuse_settings("--max-running " + std::to_string(o.batch) + ": " + adapter->arch() +
                                                                        " batches at most " + std::to_string(adapter->max_slots()) + " slots").c_str());
         return 2;
+    }
+    if (!o.lora_root.empty()) {
+        if ((!o.serve && !o.gpu_plan) || o.max_running > 1 || o.batch > 1 ||
+            !basalt::program::serve::runtime_lora::canonical_root(o.lora_root)) {
+            basalt::log::error("basalt", "--lora-root needs --serve, one running request and an absolute directory");
+            return 2;
+        }
+        // Neither the live prefix nor parked state is keyed by generation. Read from position zero, also
+        // on a return to the base model. Zero these before sizing or opening any cache.
+        o.prompt_cache = 0;
+        o.conversation_cache_mib = o.conversation_cache_disk_mib = o.conversation_cache_prefault_mib = 0;
+        o.conversation_cache_slots = 0;
     }
     if (o.stall_seconds < 0) {
         basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);

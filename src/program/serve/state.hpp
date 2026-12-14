@@ -99,6 +99,7 @@ public:
     virtual ~Runtime();
     int execute();
     Flow dispatch();
+    uint64_t last_lora_generation = 0;   // monotonic id high-water mark, only on the command thread
     int run_requests();
     int shutdown();
     int init_protocol();

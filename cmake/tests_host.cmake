@@ -154,6 +154,12 @@ target_include_directories(pool_floor_room_test PRIVATE src/models/qwen4exp/serv
 target_link_libraries(pool_floor_room_test PRIVATE warnings)
 basalt_cpu_test(NAME pool_floor_room_test COMMAND pool_floor_room_test)
 set_tests_properties(pool_floor_room_test PROPERTIES TIMEOUT 60)
+# Solo runtime LoRA: generation lifetime and the local PEFT directory boundary.
+add_executable(lora_protocol_test tests/program/lora_protocol_test.cpp)
+target_include_directories(lora_protocol_test PRIVATE src/program/serve)
+target_link_libraries(lora_protocol_test PRIVATE warnings)
+basalt_cpu_test(NAME lora_protocol_test COMMAND lora_protocol_test)
+set_tests_properties(lora_protocol_test PROPERTIES TIMEOUT 60)
 # the order of a SLEEP's and a WAKE's steps: sleep_order.hpp over recording steps (CPU only)
 add_executable(sleep_order_test tests/program/sleep_order_test.cpp)
 target_include_directories(sleep_order_test PRIVATE src/program/serve include)

@@ -187,6 +187,12 @@ struct PrefillRequest {
 class ModelSession {
 public:
     virtual ~ModelSession() = default;
+    /// Runtime LoRA, opt-in. The server serializes all changes and requests. Positive generations are
+    /// immutable host adapters. Binding 0 selects the unmodified model. No unsupported model accepts a load.
+    virtual bool supports_lora() const { return false; }
+    virtual bool load_lora(uint64_t, const std::string&, std::string&) { return false; }
+    virtual bool unload_lora(uint64_t, std::string&) { return false; }
+    virtual bool set_lora(uint64_t, std::string&) { return false; }
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute

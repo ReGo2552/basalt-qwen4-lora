@@ -1,5 +1,6 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "state.hpp"
+#include "lora.hpp"
 #include "sleep_order.hpp"
 #include "trace_reply.hpp"
 #include "../cli/tokens.hpp"
@@ -251,6 +252,14 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    if (line == "LORA" || line.rfind("LORA ", 0) == 0) {
+        const BusyScope busy_scope("LoRA");
+        const auto reply = asleep || batch_on() ? "LORA ERR engine is asleep or busy"
+            : runtime_lora::change(line, o.lora_root, last_lora_generation, slot_session(0));
+        std::printf("%s\n", reply.c_str());
+        std::fflush(stdout);
+        return Flow::next;
+    }
     if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
         clear_conversation_cache();
         return Flow::next;
@@ -319,6 +328,12 @@ Flow Runtime::dispatch() {
     park_prefault_idle_ = false;
     admit_slot = -1;
     solo_slot = -1;
+    if (!o.lora_root.empty() && (line.rfind("SGEN", 0) == 0 || line.rfind("BGEN", 0) == 0)) {
+        drop_gent_ref(*this, line.c_str());
+        std::printf("ERR runtime LoRA needs solo requests\n");
+        std::fflush(stdout);
+        return Flow::next;
+    }
     if (line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0) {   // SGEN <slot> <max_new> ...: a GEN in that slot
         const bool simg = line.rfind("SGENI ", 0) == 0;
         char* e1 = nullptr;
