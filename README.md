@@ -31,9 +31,11 @@ On an RTX 5060 8 GB, start with the existing Qwen4 NVFP4 pack, 8K context, and `
 Use the same prompt and greedy decoding with no LoRA, with LoRA, and then with no LoRA again.
 Compare the token log probabilities even if the answer text does not change.
 
-**Verified:** patch applies cleanly; changed C++/CUDA files compiled; CPU loader and protocol tests
-and HTTP tests with a scripted backend passed. Real GPU inference, whole-engine build and the
-128K/256K performance of the adapted build are not validated by these checks.
+**Verified:** a clean clone of this repository and the setup script reproduce the patched source tree.
+The Qwen4-only Linux Release engine built and linked for `sm_120`; the executable reports `v0.7.3`
+and exposes `--lora-root`. CPU loader and protocol tests and HTTP tests with a scripted backend passed.
+The CUDA parity test was skipped because no CUDA device was available. Real GPU inference, the Windows
+build and 128K/256K performance are not validated by these checks.
 
 ## Files
 
