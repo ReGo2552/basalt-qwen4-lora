@@ -229,7 +229,9 @@ curl -fsS http://127.0.0.1:8080/v1/unload_lora_adapter \
 ```
 
 Use the ID returned by `GET /v1/models` for `MODEL_ID`. Omit `lora` to run the base model; use
-`GET /v1/lora_adapters` to list registered names. Registration and selection do not restart the engine.
+`GET /v1/lora_adapters` to list registered names. Registration and selection do not restart the engine. Load and unload require an idle worker; a busy worker returns HTTP 409.
 Use a trusted local server and configure authentication before exposing it beyond localhost. The fixed
 adapter workspace is reserved before sizing the expert cache, and cross-request prompt and conversation
 reuse is disabled in this mode. Omit `--lora-root` to retain the original serving path and cache policy.
+
+See the [LoRA verification and benchmark procedure](qwen4-lora-qa.md) before relying on an adapted build.
