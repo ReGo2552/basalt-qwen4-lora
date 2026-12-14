@@ -1,0 +1,3487 @@
+diff --git a/README.md b/README.md
+index d603b8e..59468c4 100644
+--- a/README.md
++++ b/README.md
+@@ -5,6 +5,62 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integra
+ (Arm64, sm_121), with what does not fit in VRAM
+ (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
+ 
++## Experimental fork: runtime LoRA for Qwen4-35B-A3B
++
++This branch is based on upstream Basalt `7e8de8d`. Load and unload separate PEFT adapters at runtime and
++select one per text request; the `.basalt` pack and its quantized weights are never rewritten. The branch
++supports ordinary rank 1–128 LoRA on QSA `q_proj/k_proj/v_proj/o_proj`, not GDN, experts, vision targets,
++or `lm_head`. It runs on one GPU with one active request; concurrent clients may queue. The opt-in mode
++disables cross-request cache reuse. Use an operator-owned local adapter directory and keep the test server
++on loopback.
++
++### Verify on Windows / RTX 5060
++
++From a Visual Studio Developer PowerShell with CUDA 13, CMake 3.30+ and `uv` installed, build this branch
++rather than the upstream release binary:
++
++```powershell
++cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
++cmake --build --preset release
++ctest --test-dir build -C Release --output-on-failure -R '^(qwen4exp_lora_peft_test|lora_protocol_test|qsa_lora_parity)$'
++```
++
++A skipped GPU test is not a pass. For the first actual model run, use your existing Qwen4 NVFP4 pack and
++a compatible adapter such as [harness-hub/pi-adapted](https://huggingface.co/harness-hub/Qwen4-35B-A3B-pi-adapted).
++Place `adapter_config.json` and `adapter_model.safetensors` under `$Adapters\pi`. Use real files, not
++links, and replace the paths below:
++
++```powershell
++$Pack = 'D:\models\Qwen4-35B-A3B-NVFP4.basalt'
++$Adapters = 'D:\models\adapters'
++.\bin\basalt.exe serve $Pack --host 127.0.0.1 --port 8080 --max-running 1 --max-context 8192 --kv nvfp4 --ple-io ram --spec 0 --lora-root $Adapters
++```
++
++From another PowerShell, compare the same greedy request without LoRA, with LoRA, then without it again:
++
++```powershell
++$Api = 'http://127.0.0.1:8080/v1'
++$Model = (Invoke-RestMethod "$Api/models").data[0].id
++$Body = @{model=$Model; messages=@(@{role='user';content='Write a small Go unit test.'}); temperature=0; max_tokens=96; logprobs=$true; top_logprobs=3}
++function Invoke-Chat { Invoke-RestMethod "$Api/chat/completions" -Method Post -ContentType 'application/json' -Body ($Body | ConvertTo-Json -Depth 6) }
++$Base = Invoke-Chat
++Invoke-RestMethod "$Api/load_lora_adapter" -Method Post -ContentType 'application/json' -Body '{"lora_name":"pi"}'
++$Body.lora = 'pi'
++$Adapted = Invoke-Chat
++$Body.Remove('lora')
++$Again = Invoke-Chat
++Invoke-RestMethod "$Api/unload_lora_adapter" -Method Post -ContentType 'application/json' -Body '{"lora_name":"pi"}'
++```
++
++Compare `choices[0].logprobs.content`, not just visible text: the same tokens can have different log
++probabilities. The two base requests should agree under the same deterministic configuration. Use the
++[verification guide](docs/models/qwen4-lora-qa.md) for two adapters, unloading, MTP/DFlash2 and the
++[8 GB lab profile](https://github.com/ReGo2552/qwen4-35b-a3b-8gb-lab).
++
++**Validation so far:** changed C++/CUDA files compiled; CPU loader and protocol tests passed. HTTP
++adapter selection, isolation and unload passed with a test backend. The full executable build,
++real GPU inference, and 128K/256K performance are not established by these checks.
++
+ <p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
+ 
+ **Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+diff --git a/cmake/model_libs.cmake b/cmake/model_libs.cmake
+index c1b41d7..5ff1d30 100644
+--- a/cmake/model_libs.cmake
++++ b/cmake/model_libs.cmake
+@@ -25,6 +25,8 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
+   src/models/qwen4exp/load/split.cpp
+   src/models/qwen4exp/load/dense_i8.cpp
+   src/models/qwen4exp/load/helpers.cpp
++  src/models/qwen4exp/lora/peft.cpp
++  src/models/qwen4exp/lora/bank.cpp
+   src/models/qwen4exp/load/model.cpp
+   src/models/qwen4exp/load/layer_plan.cpp
+   src/models/qwen4exp/load/weights.cpp
+@@ -75,7 +77,8 @@ if(_qwen4exp_cuobjdump)
+   set(_qwen4exp_kernel_archives
+     core kernels kernels_tile window_gemm fp8_tma mmq
+     prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
+-    model_qwen4exp_kernels model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
++    model_qwen4exp_kernels model_qwen4exp_lora_kernels model_qwen4exp_hc_fp8_mix
++    model_qwen4exp_prefill model_qwen4exp_moe_fused)
+   set(_qwen4exp_stack_inputs)
+   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
+     list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
+@@ -94,6 +97,10 @@ if(_qwen4exp_cuobjdump)
+   target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4EXP_HAS_KERNEL_STACK)
+ endif()
+ if(BUILD_TESTING)
++  add_executable(qwen4exp_lora_peft_test tests/models/qwen4exp/lora_peft_test.cpp src/models/qwen4exp/lora/peft.cpp)
++  target_include_directories(qwen4exp_lora_peft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  target_link_libraries(qwen4exp_lora_peft_test PRIVATE warnings)
++  basalt_cpu_test(NAME qwen4exp_lora_peft_test COMMAND qwen4exp_lora_peft_test)
+   # a peer's deal: the experts the main card lacks, then copies of its coldest in the room left (CPU only)
+   add_executable(qwen4exp_peer_deal_test tests/models/qwen4exp/load/peer_deal_test.cpp src/model/multi_gpu.cpp
+                  src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
+index 3a759cd..0417189 100644
+--- a/cmake/tests_host.cmake
++++ b/cmake/tests_host.cmake
+@@ -154,6 +154,12 @@ target_include_directories(pool_floor_room_test PRIVATE src/models/qwen4exp/serv
+ target_link_libraries(pool_floor_room_test PRIVATE warnings)
+ basalt_cpu_test(NAME pool_floor_room_test COMMAND pool_floor_room_test)
+ set_tests_properties(pool_floor_room_test PROPERTIES TIMEOUT 60)
++# Solo runtime LoRA: generation lifetime and the local PEFT directory boundary.
++add_executable(lora_protocol_test tests/program/lora_protocol_test.cpp)
++target_include_directories(lora_protocol_test PRIVATE src/program/serve)
++target_link_libraries(lora_protocol_test PRIVATE warnings)
++basalt_cpu_test(NAME lora_protocol_test COMMAND lora_protocol_test)
++set_tests_properties(lora_protocol_test PROPERTIES TIMEOUT 60)
+ # the order of a SLEEP's and a WAKE's steps: sleep_order.hpp over recording steps (CPU only)
+ add_executable(sleep_order_test tests/program/sleep_order_test.cpp)
+ target_include_directories(sleep_order_test PRIVATE src/program/serve include)
+diff --git a/data/flags.toml b/data/flags.toml
+index bc270d3..3cdddcc 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -157,6 +157,9 @@ vision-external.doc = {binary = "serve", default = "off", text = "The server tak
+ no-prompt-skip.flag = {models = ["deepseek41"]}
+ no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
+ no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
++lora-root.flag = {value = "DIR", type = "string", models = ["qwen4exp"]}
++lora-root.help = "--serve: trusted absolute directory of local PEFT adapters for Qwen4-35B-A3B.\nOne running request; no conversation or prompt cache"
++lora-root.doc = {type = "absolute directory", default = "off", text = "Qwen4-35B-A3B. Allow runtime LoRA from trusted subdirectories only. One model, one GPU, one running request. Disables prompt and conversation reuse for all requests, including base."}
+ prompt-cache.flag = {value = "N", type = "int", min = 0, default = 6}
+ prompt-cache.help = "--serve: keep N conversation checkpoints between requests (default {default}, ~118 MB\nof RAM each; 0 = read every prompt from the start)"
+ prompt-cache.doc = {type = "integer", default = "6", text = "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index 03bf0e3..9fb74a4 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -143,6 +143,7 @@
+     "no-capture": {"type": "boolean", "description": "Run layers directly, not as graphs. Needs `--no-pool`."},
+     "vision-external": {"type": "boolean", "description": "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."},
+     "no-prompt-skip": {"type": "boolean", "description": "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"},
++    "lora-root": {"type": ["string", "number"], "description": "Qwen4-35B-A3B. Allow runtime LoRA from trusted subdirectories only. One model, one GPU, one running request. Disables prompt and conversation reuse for all requests, including base."},
+     "prompt-cache": {"type": ["string", "number"], "description": "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."},
+     "checkpoint-pool-mib": {"type": ["string", "number"], "description": "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."},
+     "conversation-cache-mib": {"type": ["string", "number"], "description": "RAM budget for parked conversations, not counting the idle slots' own (below), held page-locked while they stay parked."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index e03f660..dc8bf63 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -228,6 +228,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
+ <!-- flag rows: server engine -->
+ | Setting | Where | Type, values | Default | What it does |
+ | --- | --- | --- | --- | --- |
++| `lora-root` | engine | absolute directory | off | Qwen4-35B-A3B. Allow runtime LoRA from trusted subdirectories only. One model, one GPU, one running request. Disables prompt and conversation reuse for all requests, including base. |
+ | `prompt-cache` | engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
+ | `checkpoint-pool-mib` | engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
+ | `prompt-cache-every` | engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
+diff --git a/docs/models/qwen4-35b-a3b.md b/docs/models/qwen4-35b-a3b.md
+index a293e70..b56a4b3 100644
+--- a/docs/models/qwen4-35b-a3b.md
++++ b/docs/models/qwen4-35b-a3b.md
+@@ -204,3 +204,34 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
+ The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
+ 
+ `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
++
++## Runtime LoRA (QSA projections)
++
++For text requests on a single GPU, `basalt serve` can apply ordinary PEFT LoRA to this model's full-attention
++QSA `q_proj`, `k_proj`, `v_proj` and `o_proj` without modifying the model pack or its quantized weights.
++Use `--max-running 1`; requests can queue but cannot run in parallel on this worker. GDN, experts, indexer,
++vision and `lm_head` adapter targets are not supported. Rank 1–128 is supported, using a single rank and scale
++per adapter; rsLoRA, DoRA and adapter bias are not supported. An adapter with an unsupported target is refused in full.
++
++Put trusted adapters in named subdirectories under one absolute directory. Each requires `adapter_config.json`
++and `adapter_model.safetensors`. For example, with `/models/adapters/pi` already populated:
++
++```bash
++basalt serve /models/Qwen4-35B-A3B-NVFP4.basalt --host 127.0.0.1 --port 8080 \
++  --max-running 1 --max-context 32768 --spec 0 --lora-root /models/adapters
++curl -fsS http://127.0.0.1:8080/v1/load_lora_adapter \
++  -H 'Content-Type: application/json' -d '{"lora_name":"pi"}'
++curl -fsS http://127.0.0.1:8080/v1/chat/completions \
++  -H 'Content-Type: application/json' \
++  -d '{"model":"MODEL_ID","lora":"pi","messages":[{"role":"user","content":"Write a tiny Go test."}],"max_tokens":80}'
++curl -fsS http://127.0.0.1:8080/v1/unload_lora_adapter \
++  -H 'Content-Type: application/json' -d '{"lora_name":"pi"}'
++```
++
++Use the ID returned by `GET /v1/models` for `MODEL_ID`. Omit `lora` to run the base model; use
++`GET /v1/lora_adapters` to list registered names. Registration and selection do not restart the engine. Load and unload require an idle worker; a busy worker returns HTTP 409.
++Use a trusted local server and configure authentication before exposing it beyond localhost. The fixed
++adapter workspace is reserved before sizing the expert cache, and cross-request prompt and conversation
++reuse is disabled in this mode. Omit `--lora-root` to retain the original serving path and cache policy.
++
++See the [LoRA verification and benchmark procedure](qwen4-lora-qa.md) before relying on an adapted build.
+diff --git a/docs/models/qwen4-lora-qa.md b/docs/models/qwen4-lora-qa.md
+new file mode 100644
+index 0000000..14d10fe
+--- /dev/null
++++ b/docs/models/qwen4-lora-qa.md
+@@ -0,0 +1,111 @@
++# Runtime QSA LoRA: verification
++
++These are test instructions, not measured speed or quality results. Run from the repository root.
++Use Python 3.12+ from the [test environment](../building.md#the-servers-python-environment)
++(`uv sync --group test`, then activate `.venv`). The samples below use Linux paths.
++
++## No model, no GPU
++
++```sh
++python tests/models/qwen4exp/test_lora_reference.py -v
++c++ -O2 -std=c++20 -Iinclude tests/models/qwen4exp/lora_projection_probe.cpp src/models/qwen4exp/lora/peft.cpp -o /tmp/lora-probe
++python tests/models/qwen4exp/lora_reference.py /tmp/lora-probe
++```
++
++The first check compares the unmerged projection to selected rows of an explicit double-precision
++`W + (alpha/r) B A` using synthetic dequantized int8 rows. It checks row positions and widths,
++zero scale and non-mutation. The second runs the **actual host loader** on two seeded FP16 PEFT
++directories (rank 8, alpha 16, all four projections on all ten QSA layers). A scalar host probe and
++NumPy independently compute every output element. It also requires rejection of layer 0 (not QSA).
++The rejection line is expected. Neither check runs an inference kernel.
++
++## CUDA, no model
++
++```sh
++cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
++cmake --build build --config Release --target qsa_lora_parity
++ctest --test-dir build -C Release -R '^qsa_lora_parity$' --output-on-failure
++build/qsa_lora_parity --bench
++```
++
++Check the actual result: a skipped GPU test is **not** a pass. Keep the error metrics, row and
++rank coverage, capture/replay switch checks and microbench output with the GPU power limit.
++
++## Local HTTP check with a real pack
++
++Use a dedicated loopback server and a new, empty, operator-owned adapter directory. The test
++writes temporary PEFT files there, loads and unloads only its own names, and never starts or
++stops a server. It needs a single model, no other clients, and access to the exact served pack.
++Use `--port N` and `--key-file FILE` on the Python command if needed. Set `PACK` to the absolute
++path of the NVFP4 pack and `QA` to the absolute test directory. Use the same paths in both terminals.
++
++1. With the unmodified build, then again with the candidate **without** `--lora-root`, start a
++   fresh server for each run. These diagnostic flags fix expert execution for parity, not speed.
++
++   ```sh
++   bin/basalt serve "$PACK" --host 127.0.0.1 --port 8080 --kv nvfp4 --max-context 8192 --max-running 1 --spec 0 --reproducible --diag-fixed-experts
++   ```
++
++   From the other terminal, run the first line for the unmodified build, the second for the candidate.
++
++   ```sh
++   python tests/models/qwen4exp/check_lora_http.py --stock-only --pack "$PACK" --draft off > /tmp/stock.json
++   python tests/models/qwen4exp/check_lora_http.py --stock-only --pack "$PACK" --draft off --against /tmp/stock.json
++   ```
++
++2. Restart the candidate with the same arguments plus `--lora-root "$QA"`. In the second terminal:
++
++   ```sh
++   python tests/models/qwen4exp/check_lora_http.py --root "$QA" --pack "$PACK" --draft off --against /tmp/stock.json > /tmp/direct.json
++   ```
++
++3. Restart twice, replacing `--spec 0` first by `--spec 8 --drafter dflash2`, then by
++   `--spec 8 --drafter mtp`. Run this check against each. Require actual draft proposals
++   and the same greedy content token bytes as direct decoding on stock, A and B.
++
++   ```sh
++   python tests/models/qwen4exp/check_lora_http.py --root "$QA" --pack "$PACK" --draft on --against /tmp/direct.json
++   ```
++
++The probe hashes the pack before and after the checks (two full reads). Chat requests use the same
++session and prompt. It also checks a raw completion and the generation headers on both routes.
++First and subsequent answer-token logprob fingerprints must distinguish
++stock, A and B, even when greedy text agrees. These are **end-to-end** observations, not proof
++of a particular kernel: compare with the CUDA test and engine traces. Replays in the same run
++must match exactly. A first-token stream hook attempts to unload the active adapter (409 expected),
++then submits competing stock and B requests. They may queue: this tests isolation, not parallel GPU
++inference. It also checks invalid and duplicate loads, unknown IDs, zero cached prompt tokens even on
++repeat requests, a fresh generation after replacing A's files with B, and stock after all unloads.
++If a stream ends before the busy check, increase `--tokens` or use a longer-answer `--prompt FILE`.
++
++## B5-style memory and speed checks
++
++The [8 GB lab launcher](https://github.com/ReGo2552/qwen4-35b-a3b-8gb-lab/blob/main/configs/launchers/qwen4-basalt.ps1)
++is a reference for the RTX 5060 8 GB / 48 GB RAM profile, not LoRA evidence. After the small-context
++checks, remove the diagnostic flags. Start with `--max-context 32768`, then 131072, then 262144
++only if memory permits. The last configuration is:
++
++```sh
++bin/basalt serve "$PACK" --host 127.0.0.1 --port 8080 --kv nvfp4 --kv-resident 20480 --max-context 262144 --ple-io ram --ram-reserve-mib 3072 --drafter dflash2 --max-running 1 --lora-root "$QA"
++```
++
++Use a fresh server for **each** sample, with identical UTF-8 prompt files and output cap.
++The sample modes omit logprobs and pack reads, and reject a nonzero cache hit.
++
++```sh
++python tests/models/qwen4exp/check_lora_http.py --sample base --prompt "$PROMPT" --tokens 256
++python tests/models/qwen4exp/check_lora_http.py --sample a --root "$QA" --prompt "$PROMPT" --tokens 256
++```
++
++- In one session alternate baseline, candidate, candidate, baseline. First compare stock builds
++  without LoRA; then measure enabling the feature with no selection; finally compare stock versus
++  selected A on the enabled candidate. Match expert placement in each pair and keep all four raw
++  records. Record revisions, pack hash, OS, driver, command, GPU power limit, actual expert slots,
++  peak VRAM, host RAM and any paging. Note the extra cost of disabling reuse on multi-turn prompts.
++- Record adapter load time separately. Report actual `prompt_n`, `prompt_ms`, `predicted_n`,
++  `predicted_ms`, decode windows and draft counts, not just tokens/s. Verify the input length;
++  setting the capacity alone does not test a long context. Leave room for chat framing and outputs.
++- Use [basalt-bench](../configuration/diagnostics.md) separately for unadapted engine window
++  ms and passes/s. HTTP request times are not kernel timings. Do not treat random fixtures as a
++  quality test. For a trained adapter, compare with its own matching BF16 PEFT reference, tokenizer
++  and chat template, and run the [paired quality checks](../precision/quality-suite.md) on stock.
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index b048665..33dbbbb 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -187,6 +187,12 @@ struct PrefillRequest {
+ class ModelSession {
+ public:
+     virtual ~ModelSession() = default;
++    /// Runtime LoRA, opt-in. The server serializes all changes and requests. Positive generations are
++    /// immutable host adapters. Binding 0 selects the unmodified model. No unsupported model accepts a load.
++    virtual bool supports_lora() const { return false; }
++    virtual bool load_lora(uint64_t, const std::string&, std::string&) { return false; }
++    virtual bool unload_lora(uint64_t, std::string&) { return false; }
++    virtual bool set_lora(uint64_t, std::string&) { return false; }
+     virtual Result decode_window(const DecodeRequest& r) = 0;
+     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index 422fda7..9db746d 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 0220038ab73c6424958406088d56942e65b98c501b240439dab5dddfe1fcb73d
++// table sha256 75d7fda0a81a21bea880d2d6d6df91ba49f9af8ae2a2d3c592316c7847ab279b
+ // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+@@ -82,6 +82,7 @@ BASALT_FLAG(kv, "--kv", String, false, false, 0xff, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG_COMMAND(list_flags, "--list-flags")
++BASALT_FLAG(lora_root, "--lora-root", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x1ff, 0, "", "", "basalt")
+diff --git a/include/basalt/models/qwen4exp/decode/layout.hpp b/include/basalt/models/qwen4exp/decode/layout.hpp
+index 7fdbedd..2664156 100644
+--- a/include/basalt/models/qwen4exp/decode/layout.hpp
++++ b/include/basalt/models/qwen4exp/decode/layout.hpp
+@@ -20,6 +20,8 @@
+ #include <cstdint>
+ #include <string>
+ 
++namespace basalt::models::qwen4exp::lora { class Device; }
++
+ namespace basalt::core {
+ 
+ /// The model's geometry, taken from the model definition and the artifact's own metadata.  Every field here
+@@ -72,6 +74,9 @@ struct ModelGeometry {
+     int64_t ple_dim = 160;
+     int64_t ple_eos = 248044;
+ 
++    // Non-owning: installed at load, before any captures. The engine owns it until all graphs are destroyed.
++    const models::qwen4exp::lora::Device* lora = nullptr;
++
+     int64_t hc_dim() const { return hc * n_embd; }
+     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
+     int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
+diff --git a/include/basalt/models/qwen4exp/kernels/lora.hpp b/include/basalt/models/qwen4exp/kernels/lora.hpp
+new file mode 100644
+index 0000000..6556653
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/kernels/lora.hpp
+@@ -0,0 +1,44 @@
++// QSA LoRA: one active adapter per engine. Device memory is separate from the packed base weights.
++#pragma once
++
++#include "basalt/models/qwen4exp/lora/peft.hpp"
++#include <cstddef>
++#include <cstdint>
++
++namespace basalt::core { struct ModelGeometry; }
++
++namespace basalt::models::qwen4exp::lora {
++
++struct Slot;
++
++class Device {
++public:
++    Device() = default;
++    ~Device();
++    Device(const Device&) = delete;
++    Device& operator=(const Device&) = delete;
++
++    static size_t bytes(const Adapter& adapter);
++    static size_t max_bytes();
++    static size_t overhead();
++
++    // On the model's CUDA device, before copying g or capturing any graphs. A zero reserve takes max_bytes().
++    bool init(core::ModelGeometry& g, std::string& err, size_t reserve_bytes = 0);
++    // Only at a serialized request boundary. Flush all prefix/session state when switching. nullptr selects the base.
++    // If upload fails the caller must not run a graph until a successful rebind.
++    bool bind(const Adapter* adapter, std::string& err);
++
++    // y += scale * B * (A * x), contiguous rows. X is FP32 or FP16 bits; Y is FP32 or BF16 bits.
++    // The Q, K and V streams may overlap; repeated calls for the same target must be ordered.
++    template <class X, class Y>
++    bool add(int64_t layer, Target target, const X* x, Y* y, int64_t rows, void* stream, std::string& err) const;
++
++private:
++    Slot* slots_ = nullptr;
++    size_t capacity_ = 0;
++    int device_ = -1;
++    bool ready_ = false;
++    int ranks_[40] = {};   // ten attention layers, four projections each
++};
++
++}  // namespace basalt::models::qwen4exp::lora
+diff --git a/include/basalt/models/qwen4exp/lora/peft.hpp b/include/basalt/models/qwen4exp/lora/peft.hpp
+new file mode 100644
+index 0000000..0d6c86e
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/lora/peft.hpp
+@@ -0,0 +1,26 @@
++// Qwen4-35B-A3B: a validated PEFT adapter, separate from the model's weights.
++#pragma once
++
++#include <string>
++#include <vector>
++
++namespace basalt::models::qwen4exp::lora {
++
++enum class Target { Q, K, V, O };
++
++struct Projection {
++    int layer = 0;      ///< zero-based model layer, not the QSA ordinal
++    Target target = Target::Q;
++    int rank = 0, in = 0, out = 0;
++    float scale = 0;    ///< alpha / rank
++    std::vector<float> a, b;   ///< row-major [rank,in] and [out,rank]; Q includes its output gate
++};
++
++struct Adapter {
++    std::vector<Projection> projections;   ///< unique, sorted by (layer, target)
++};
++
++/// Reads adapter_config.json and adapter_model.safetensors only. On failure out is unchanged.
++bool load_peft(const std::string& directory, Adapter& out, std::string& err);
++
++}  // namespace basalt::models::qwen4exp::lora
+diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
+index aed9724..72a9597 100644
+--- a/include/basalt/program/options.hpp
++++ b/include/basalt/program/options.hpp
+@@ -92,6 +92,7 @@ struct CommonOptions {
+     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
+     /// A served start runs --max-running slots, 1 when unset (ModelAdapter::pooled_slots).
+     int batch = 0;
++    std::string lora_root;           ///< --serve: trusted directory of local adapter subdirectories (empty: off)
+     /// --max-running N: the most requests a model that batches runs at once (vLLM's max_num_seqs; 0: unset, one). The
+     /// model sizes its batch windows and slot buffers from it (model::batch_window_rows).
+     int max_running = model::flag_default::max_running;
+diff --git a/serve/api/openapi.py b/serve/api/openapi.py
+index c695e66..925028f 100644
+--- a/serve/api/openapi.py
++++ b/serve/api/openapi.py
+@@ -79,7 +79,16 @@ def _schemas() -> dict:
+                 "format": {"type": "object"}},
+                 "required": ["name"]}],
+             "additionalProperties": True},
++        "LoRAChoice": {"type": ["string", "null"], "description":
++                       "One loaded adapter name; omit or pass null for base. Text only; requires --lora-root."},
++        "LoRAControl": {"type": "object", "properties": {
++            "lora_name": {"type": "string", "description": "Name of one trusted subdirectory, not a path."}},
++            "required": ["lora_name"], "additionalProperties": False},
++        "LoRAEntry": {"type": "object", "properties": {
++            "lora_name": {"type": "string"}, "generation": {"type": "integer", "minimum": 1}},
++            "required": ["lora_name", "generation"]},
+         "CompletionRequest": {"type": "object", "properties": {
++            "lora": _ref("LoRAChoice"),
+             "model": {"type": "string"},
+             "prompt": {"oneOf": [{"type": "string"},
+                                  {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1}],
+@@ -98,6 +107,7 @@ def _schemas() -> dict:
+             "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
+             "required": ["prompt"], "additionalProperties": True},
+         "ChatRequest": {"type": "object", "properties": {
++            "lora": _ref("LoRAChoice"),
+             "model": {"type": "string", "description": "the loaded model's alias; one model loaded: any name"},
+             "messages": {"type": "array", "items": _ref("ChatMessage")},
+             "stream": {"type": "boolean", "description": "the reply as server-sent events: one `chat.completion.chunk` per step, a final `usage` chunk under `stream_options`"},
+@@ -264,6 +274,12 @@ def _paths() -> dict:
+             out.update(extra)
+         return out
+ 
++    def lora_control(op, desc):
++        return post("Control", op, desc, "LoRAControl", {"responses": {
++            "200": {"description": "the confirmed generation",
++                    "content": {"application/json": {"schema": _ref("LoRAEntry")}}},
++            "400": _err(), "401": _err(), "409": _err(), "503": _err()}})
++
+     return {
+         "/v1/chat/completions": {"post": post(
+             "Chat", "createChatCompletion", "one answer, streamed or not", "ChatRequest",
+@@ -323,6 +339,13 @@ def _paths() -> dict:
+         "/v1/status": {"get": {"tags": ["Server"], "summary": "the loaded models, queue and engine status",
+                                "operationId": "v1Status",
+                                "responses": {"200": {"description": "the status"}, "401": _err()}}},
++        "/v1/lora_adapters": {"get": {"tags": ["Control"], "summary": "list loaded LoRA adapters",
++            "operationId": "listLoRAAdapters", "responses": {
++                "200": {"description": "registered adapters", "content": {"application/json": {
++                    "schema": {"type": "object", "properties": {
++                        "data": {"type": "array", "items": _ref("LoRAEntry")}}}}}}, "400": _err(), "401": _err()}}},
++        "/v1/load_lora_adapter": {"post": lora_control("loadLoRAAdapter", "register a local PEFT adapter")},
++        "/v1/unload_lora_adapter": {"post": lora_control("unloadLoRAAdapter", "unload an unpinned LoRA adapter")},
+         "/v1/load": {"post": post("Control", "loadModel", "load a model ahead of a request", "ControlRequest")},
+         "/v1/unload": {"post": post("Control", "unloadModel", "unload a model", "ControlRequest")},
+         "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "ControlRequest")},
+diff --git a/serve/engine/process.py b/serve/engine/process.py
+index b6f3987..9503427 100644
+--- a/serve/engine/process.py
++++ b/serve/engine/process.py
+@@ -39,6 +39,8 @@ Protocol (one line each):
+     `more=1` on a BGEN: another request waits to be admitted, so the engine waits briefly for its lines before its next round.
+   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
+     that slot's own state, answered like a GEN.
++  * solo (INFO lora=1): LORA LOAD <generation> <name>, LORA UNLOAD <generation> -> LORA OK <generation> or
++    LORA ERR <why>. GEN and GENT take lora=<generation>; without the key the engine always binds the base.
+   * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
+   * `TRACE` -> `TRACE path=<file>` with a flight recorder dump (`--trace-ring`), or `TRACE ERR <why>` (a dump
+     is being written, the recorder is off, the dump did not finish).  At any time, also while a request decodes;
+@@ -60,6 +62,7 @@ import json
+ import math
+ import os
+ import queue
++import re
+ import signal
+ import subprocess
+ import threading
+@@ -200,6 +203,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
+                  env: dict | None = None, lazy: bool = False):
+         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
+         self.model_path = flag_value(args, "--model") or ""
++        self.lora_root = flag_value(args, "--lora-root")
+         self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
+         self.log_path = log
+         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
+@@ -653,7 +657,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
+     def restart(self, tries: int = 3):
+         """Start the engine again after it died; a start that exits before READY is retried."""
+         # A solo start omits batch_slots and a full grant omits the reason for a reduction.
+-        info = {k: v for k, v in self.info.copy().items() if not k.startswith("batch_slots")}
++        info = {k: v for k, v in self.info.copy().items() if k != "lora" and not k.startswith("batch_slots")}
+         with self.slot_cv:
+             self.starting = True                 # prepare() answers 503 meanwhile
+         self.loading, self.load_status = True, {}
+@@ -756,6 +760,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
+             keys += f" think_temp={float(tt)!r} think_close={int(tc)}"
+             seq = sampling.get("think_close_seq")
+             if seq:
++                if not isinstance(seq, str) or not re.fullmatch(r"[0-9]+(?:,[0-9]+){0,3}", seq):
++                    raise ValueError("think_close_seq: expected one to four comma-separated token ids")
+                 keys += f" think_close_seq={seq}"
+         seed = sampling.get("seed")
+         if _number(seed) and seed == int(seed):
+diff --git a/serve/engine/process_control.py b/serve/engine/process_control.py
+index 48fdb48..2083ada 100644
+--- a/serve/engine/process_control.py
++++ b/serve/engine/process_control.py
+@@ -11,6 +11,7 @@ from serve.api.logprobs import parse_line as logprob_line, token as logprob_toke
+ from serve.engine import suspend
+ from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+ from serve.util import vram
++from serve.lora import checked_name
+ from serve.engine.process_lines import request_err
+ 
+ 
+@@ -88,6 +89,39 @@ class EngineControl:
+         figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
+         return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
+ 
++    def lora_command(self, generation: int, name: str | None = None, timeout: float = 120.0) -> None:
++        """Register or unload an adapter between requests. A missing or malformed ACK makes state uncertain:
++        retire the process rather than reuse the stream or report an unconfirmed mutation."""
++        if self.batch or self.info.get("lora") != 1 or not self.lora_root:
++            raise ValueError("this engine does not support runtime LoRA in solo mode")
++        if not self.alive():
++            raise EngineDied("the engine is not running")
++        if type(generation) is not int or not 0 < generation < (1 << 64):
++            raise ValueError("invalid LoRA generation")
++        op = f"LOAD {generation} {checked_name(name)}" if name is not None else f"UNLOAD {generation}"
++        try:
++            self._send("LORA " + op)
++            deadline = time.monotonic() + timeout
++            while True:
++                left = deadline - time.monotonic()
++                if left <= 0:
++                    raise queue.Empty
++                line = self.lines.get(timeout=left)
++                if line is _WAKE:
++                    continue
++                if line is None:
++                    raise EngineDied("the engine ended during a LoRA command")
++                if line.strip() == f"LORA OK {generation}":
++                    return
++                if line.startswith("LORA ERR "):
++                    raise ValueError(line[9:].strip() or "the engine refused the LoRA command")
++                raise EngineDied("the engine returned an unexpected LoRA acknowledgement")
++        except (EngineDied, queue.Empty) as e:
++            self._retire("the LoRA command was not acknowledged")
++            if isinstance(e, queue.Empty):
++                raise EngineDied("the LoRA command timed out") from None
++            raise
++
+     def can_sleep(self) -> bool:
+         return suspend.available()
+ 
+diff --git a/serve/engine/process_lines.py b/serve/engine/process_lines.py
+index 65e6d90..eda186f 100644
+--- a/serve/engine/process_lines.py
++++ b/serve/engine/process_lines.py
+@@ -71,7 +71,7 @@ def relay_auto_flags(line: str) -> bool:
+ # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
+ # its log, such as a device-side trap message.
+ PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
+-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "CACHE ", "ENC ", "VIDEO ") + CONSOLE_LINES
++                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "CACHE ", "LORA ", "ENC ", "VIDEO ") + CONSOLE_LINES
+ 
+ 
+ def log_unparsed(line: str, log) -> None:
+diff --git a/serve/engine/process_solo.py b/serve/engine/process_solo.py
+index d5572de..272e79e 100644
+--- a/serve/engine/process_solo.py
++++ b/serve/engine/process_solo.py
+@@ -7,6 +7,7 @@ import time
+ from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
+ from serve.engine.errors import EngineDied, EngineError
+ from serve.prompt import PromptText
++from serve.lora import engine_key as lora_key
+ from serve.engine.process_control import PP_CHUNK_MAX, PP_FLOOR_TOK_S, PP_SLACK, _WAKE, _attach_wake
+ from serve.engine.process_lines import request_err
+ 
+@@ -38,6 +39,9 @@ class EngineSolo:
+     def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session):
+         if not self.alive():
+             raise EngineDied("the engine is unavailable; this request was not sent")
++        adapter = lora_key(self, sampling)
++        if adapter and embeddings:
++            raise ValueError("LoRA requests support text only")
+         text = ids if isinstance(ids, PromptText) else None
+         if text is not None and (embeddings or not self.info.get("text_prompt")):
+             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
+@@ -52,11 +56,11 @@ class EngineSolo:
+         if text is not None:
+             body = text.text
+             clip = " clip=1" if text.clip else ""
+-            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
++            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{adapter}{clip} "
+                        f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
+         else:
+             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
+-                f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
++                f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{adapter}"
+             payload = f"{head} {','.join(str(int(t)) for t in ids)}\n"
+         proc, wlock = self.proc, self._wlock()
+         try:
+diff --git a/serve/handler.py b/serve/handler.py
+index f3cc41b..d371c91 100644
+--- a/serve/handler.py
++++ b/serve/handler.py
+@@ -9,6 +9,7 @@ import socket
+ import sys
+ import threading
+ import time
++from contextlib import nullcontext
+ from dataclasses import replace
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from urllib.parse import parse_qs, urlsplit
+@@ -38,6 +39,7 @@ from serve.api.openapi import docs_page, spec as openapi_spec
+ POST_ONLY_PATHS = frozenset({
+     "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
+     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
++    "/v1/load_lora_adapter", "/v1/unload_lora_adapter",
+ })
+ # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
+ # as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
+@@ -71,6 +73,8 @@ OWN_PAGE_ROUTES = {
+     "/v1/vram": "the VRAM reserve can be changed",
+     "/v1/trace": "a trace dump can be written",
+     "/v1/cache/clear": "the conversation cache can be emptied",
++    "/v1/load_lora_adapter": "LoRA adapters can be loaded",
++    "/v1/unload_lora_adapter": "LoRA adapters can be unloaded",
+ }
+ _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
+ TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
+@@ -94,6 +98,7 @@ WEB_PATHS = frozenset({
+     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+     "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
+     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
++    "/v1/load_lora_adapter", "/v1/unload_lora_adapter",
+ })
+ WEB_PREFIXES = ("/web/", "/fonts/")
+ BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
+@@ -144,6 +149,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
+         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
+         disable_nagle_algorithm = True                      # streamed events go at once: no waiting for a coalesced segment
+ 
++        lora_binding = None                                # immutable pin through streaming or cancellation
+         watch_done = None                                   # stops this request's disconnect watcher
+         cancel = None                                       # set when the client left
+         turn = None                                         # this request's router turn
+@@ -179,6 +185,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
+             """A chat response names its request id."""
+             if self.live is not None:
+                 self.send_header("X-Request-Id", self.live.id)
++            if self.lora_binding is not None:
++                self.send_header("X-LoRA-Generation", str(self.lora_binding.generation))
+             super().end_headers()
+ 
+         def _open_live(self, rid: str, req: dict) -> None:
+@@ -512,6 +520,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
+                 self._json(200, s)
+             elif path == "/api/extra/version":
+                 self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
++            elif path == "/v1/lora_adapters":
++                if self._authorized():
++                    if router.multi or router.pools:
++                        return self._json(400, {"error": {"message": "LoRA needs a single model without replicas"}})
++                    svc = router.shown()
++                    self._json(200, {"object": "list", "data": svc.lora.rows(svc.engine)})
+             elif path in ("/v1/models", "/models"):
+                 if self._authorized():
+                     models = router.models()
+@@ -587,6 +601,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
+                 req = json.loads(self._body(body_limit) or b"{}")
+                 if not isinstance(req, dict):
+                     raise ValueError("send a JSON object")
++                if path in ("/v1/load_lora_adapter", "/v1/unload_lora_adapter"):
++                    if router.multi or router.pools:
++                        raise ValueError("LoRA needs a single model without replicas")
++                    self.svc = router.shown()
++                    self._take_turn()
++                    result = self.svc.lora.change(self.svc, req, load=path == "/v1/load_lora_adapter")
++                    self._json(200, result)
++                    return
+                 if path in ("/sleep", "/wake"):
+                     if req and set(req) != {"model"}:
+                         raise ValueError('send an empty JSON object, or {"model": NAME}')
+@@ -740,7 +762,16 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
+                 self.svc.request_ctx.path = path
+                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
+                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
+-                with document_sources(self._image_access()):   # a document by URL or path follows the image rules
++                if any(key.startswith(("lora_", "_lora")) for key in req):
++                    raise ValueError("use lora: NAME to select one loaded adapter")
++                pin = nullcontext()
++                if req.get("lora") is not None:
++                    if path not in ("/v1/chat/completions", "/v1/completions"):
++                        raise ValueError("LoRA is supported only on chat and raw completions")
++                    if router.multi or router.pools:
++                        raise ValueError("LoRA needs a single model without replicas")
++                    pin = self.svc.lora.pin(self.svc.engine, req["lora"])
++                with pin as self.lora_binding, document_sources(self._image_access()):
+                     if path == "/v1/responses":
+                         self._responses(req)
+                     elif path == "/v1/chat/completions":
+diff --git a/serve/handler_chat.py b/serve/handler_chat.py
+index 7b4a374..d43c02f 100644
+--- a/serve/handler_chat.py
++++ b/serve/handler_chat.py
+@@ -14,7 +14,8 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
+ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
+ from serve.config import checked_sampling
+-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
++from serve.frontend import anthropic_to_messages, forced_call, media_of, openai_to_messages
++from serve.lora import REQUEST_KEY as LORA_KEY
+ from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
+ from serve.api.responses import ResponsesError
+ from serve.prompt import primed
+@@ -32,6 +33,8 @@ class ChatRoutes:
+ 
+     def _openai(self, req):
+         messages, tools, kw = openai_to_messages(req)
++        if self.lora_binding is not None and media_of(messages):
++            raise ValueError("LoRA requests support text only")
+         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
+         check_format(req.get("response_format"))
+         self.svc.require_grammar(req.get("response_format"))
+@@ -53,6 +56,8 @@ class ChatRoutes:
+         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+                                              image_access=self._image_access())
+         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
++        if self.lora_binding is not None:
++            req = {**req, LORA_KEY: self.lora_binding}
+         cancel = self._client_cancel()
+         chunks = primed(self.svc.monitor.capture(
+             openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+diff --git a/serve/handler_raw.py b/serve/handler_raw.py
+index ea25704..39f5a54 100644
+--- a/serve/handler_raw.py
++++ b/serve/handler_raw.py
+@@ -9,6 +9,7 @@ from serve.engine.errors import ClientGone
+ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
+ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+ from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
++from serve.lora import REQUEST_KEY as LORA_KEY
+ from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+ from serve.api.openai import checked_n, finish_reason
+ from serve.prompt import CTX_SLACK, PromptText
+@@ -116,6 +117,8 @@ class RawRoutes:
+         stop = req.get("stop")
+         stop_strings(req)                                 # a bad stop is a 400 before streaming, as in _openai
+         sampling = self._sampling_from_raw(req, kobold=False)
++        if self.lora_binding is not None:
++            sampling[LORA_KEY] = self.lora_binding
+         spec = self._request_grammar(req)
+         if spec is not None:
+             sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
+diff --git a/serve/lora.py b/serve/lora.py
+new file mode 100644
+index 0000000..3ad1280
+--- /dev/null
++++ b/serve/lora.py
+@@ -0,0 +1,137 @@
++"""A live engine owns immutable adapter generations. Names are local to its service, never model aliases."""
++from __future__ import annotations
++
++import collections
++import re
++import threading
++import time
++from contextlib import contextmanager
++from dataclasses import dataclass
++from pathlib import Path
++
++from serve.engine.errors import EngineDied, ModelBusy
++
++REQUEST_KEY = object()  # a JSON client cannot send this key or choose a generation directly
++
++
++def checked_name(value) -> str:
++    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", value) or value.endswith("."):
++        raise ValueError("LoRA name: 1 to 64 ASCII letters, digits, dots, underscores or dashes; "
++                         "start with a letter or digit and do not end with a dot")
++    return value
++
++
++def check_directory(root: str, name: str) -> None:
++    """Only direct children of the operator-owned root, never a URL, a link, or a request-supplied path."""
++    try:
++        if Path(root).is_absolute():
++            directory = Path(root).resolve(strict=True) / name
++            files = [directory / f for f in ("adapter_config.json", "adapter_model.safetensors")]
++            if (directory.is_dir() and not directory.is_symlink() and directory.resolve(strict=True) == directory
++                    and all(f.is_file() and not f.is_symlink() and f.resolve(strict=True) == f for f in files)):
++                return
++    except (OSError, RuntimeError):
++        pass
++    raise ValueError("LoRA: expected a local PEFT directory under --lora-root without links")
++
++
++@dataclass(frozen=True)
++class Binding:
++    name: str
++    generation: int
++    epoch: int  # ProcessEngine.gen, changes on restart even when the object survives
++
++    def row(self) -> dict:
++        return {"lora_name": self.name, "generation": self.generation}
++
++
++def _supported(engine) -> bool:
++    return bool(getattr(engine, "lora_root", None) and not getattr(engine, "batch", 0)
++                and getattr(engine, "info", {}).get("lora") == 1 and hasattr(engine, "lora_command"))
++
++
++def engine_key(engine, sampling) -> str:
++    """Check the pin again *inside* the service FIFO, after any restart, on every pass of this request."""
++    binding = (sampling or {}).get(REQUEST_KEY)
++    if binding is None:
++        return ""
++    if not _supported(engine) or engine.gen != binding.epoch:
++        raise EngineDied("LoRA adapter lost on engine restart; load it again")
++    return f" lora={binding.generation}"
++
++
++class Registry:
++    """One registry per service. The lock protects name changes and pins; only changes acquire the FIFO,
++    always before this lock. The engine executes the change or refuses it before the directory is updated."""
++
++    def __init__(self):
++        self.lock = threading.Lock()
++        self.entries: dict[str, Binding] = {}
++        self.users = collections.Counter()
++        self.serial = 0
++
++    def _expire(self, engine) -> None:
++        # Never silently reload a name from potentially changed files after a process restart or unload.
++        if self.entries and (not engine.alive() or next(iter(self.entries.values())).epoch != engine.gen):
++            self.entries.clear()
++
++    def rows(self, engine) -> list:
++        with self.lock:
++            self._expire(engine)
++            return [binding.row() for binding in self.entries.values()]
++
++    @contextmanager
++    def pin(self, engine, name):
++        """Pin before queueing. Even a client disconnect or a prompt validation error releases the pin."""
++        name = checked_name(name)
++        with self.lock:
++            self._expire(engine)
++            binding = self.entries.get(name)
++            if binding is None or not _supported(engine):
++                raise ValueError("LoRA adapter not loaded; register it with /v1/load_lora_adapter")
++            self.users[binding] += 1
++        try:
++            yield binding
++        finally:
++            with self.lock:
++                self.users[binding] -= 1
++                if not self.users[binding]:
++                    del self.users[binding]
++
++    def change(self, svc, req: dict, load: bool) -> dict:
++        if set(req) != {"lora_name"}:
++            raise ValueError('send only {"lora_name":"NAME"}; paths are not accepted')
++        name = checked_name(req["lora_name"])
++        engine = svc.engine
++        root = getattr(engine, "lora_root", None)
++        if not root:
++            raise ValueError("runtime LoRA is disabled; start with --lora-root DIR")
++        if load:
++            check_directory(root, name)
++        if not svc.fifo.acquire(blocking=False):
++            raise ModelBusy("an engine request is in flight")
++        try:
++            svc.ensure_loaded()
++            with self.lock:
++                self._expire(engine)
++                if not _supported(engine):
++                    raise ValueError("this engine does not support runtime LoRA in solo mode")
++                binding = self.entries.get(name)
++                if load:
++                    if binding is not None:
++                        raise ValueError("LoRA adapter already loaded; unload it before replacing it")
++                    self.serial += 1
++                    binding = Binding(name, self.serial, engine.gen)
++                    engine.lora_command(binding.generation, name)
++                    self.entries[name] = binding
++                else:
++                    if binding is None:
++                        raise ValueError("LoRA adapter not loaded")
++                    if self.users[binding]:
++                        raise ModelBusy("a queued or running request holds this LoRA adapter")
++                    engine.lora_command(binding.generation)
++                    del self.entries[name]
++                svc.last_request_at = time.time()
++                return binding.row()
++        finally:
++            svc.fifo.release()
+diff --git a/serve/service_core.py b/serve/service_core.py
+index 087e543..5dbea3e 100644
+--- a/serve/service_core.py
++++ b/serve/service_core.py
+@@ -16,6 +16,7 @@ from serve.engine.image_source import ImageSources
+ from serve.engine.vision import VIDEO_MAX_TOKENS, Vision
+ from serve.config import GRAMMAR_DEFAULT
+ from serve.monitor import Monitor
++from serve.lora import Registry as LoraRegistry
+ 
+ 
+ # trailing effort turn (effort_end): sentences for the non-default efforts
+@@ -285,6 +286,7 @@ class ServiceCore:
+         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
+         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
+         self.fifo = threading.Lock()
++        self.lora = LoraRegistry()
+         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
+         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
+         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}
+diff --git a/serve/tests/test_lora.py b/serve/tests/test_lora.py
+new file mode 100644
+index 0000000..f42f99d
+--- /dev/null
++++ b/serve/tests/test_lora.py
+@@ -0,0 +1,200 @@
++"""Real HTTP server and ProcessEngine pipes, using a deterministic child instead of a GPU."""
++import json
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++import unittest
++import urllib.error
++import urllib.request
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++from unittest import mock
++
++from serve.engine.errors import EngineDied
++from serve.engine.process import ProcessEngine
++from serve.frontend import ChatTemplate
++from serve.handler import serve
++from serve.lora import REQUEST_KEY
++from serve.service import Service
++from serve.util.text import ByteTokenizer
++
++ROOT = Path(__file__).resolve().parents[2]
++LOAD = "/v1/load_lora_adapter"
++UNLOAD = "/v1/unload_lora_adapter"
++LIST = "/v1/lora_adapters"
++RAW = "/v1/completions"
++CHAT = "/v1/chat/completions"
++
++CHILD = r"""
++import sys, time
++from pathlib import Path
++root = Path(sys.argv[sys.argv.index("--lora-root") + 1])
++print("INFO context=4096 lora=1 text_prompt=1", flush=True)
++print("READY 4096 stop", flush=True)
++entries = {0: "_"}
++pipe = sys.stdin.buffer
++while line := pipe.readline():
++    words = line.decode().split()
++    if words[0] == "QUIT":
++        break
++    if words[0] == "LORA":
++        gen = int(words[2])
++        if words[1] == "LOAD":
++            assert len(words) == 4 and gen not in entries
++            if words[3] == "invalid":
++                print("LORA ERR invalid PEFT", flush=True)
++                continue
++            if words[3] == "wrongack":
++                print("LORA OK 0", flush=True)
++                continue
++            entries[gen] = words[3][0]
++        else:
++            assert words[1] == "UNLOAD" and len(words) == 3
++            del entries[gen]
++        print("LORA OK", gen, flush=True)
++    if words[0] in ("GENT", "GEN"):
++        size = next(s for s in words[2:] if "=" not in s)
++        if words[0] == "GENT":
++            body = pipe.read(int(size))
++            print("PT", len(body), words[1], flush=True)
++            if body == b"hold":
++                (root / "held").touch()
++                end = time.monotonic() + 10
++                while not (root / "release").exists() and time.monotonic() < end:
++                    time.sleep(0.01)
++        keys = [int(s[5:]) for s in words if s.startswith("lora=")]
++        assert len(keys) <= 1
++        print("T", ord(entries[keys[0] if keys else 0]), flush=True)
++        print("DONE 1 4 0.1 0.2 length 0 0 0", flush=True)
++"""
++
++
++class LoRA(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name) / "LoRA adapters"
++        for name in ("A", "B", "invalid", "wrongack"):
++            d = self.root / name
++            d.mkdir(parents=True)
++            (d / "adapter_config.json").write_text("{}")
++            (d / "adapter_model.safetensors").write_bytes(b"fixture")
++        script = Path(tmp.name) / "child.py"
++        script.write_text(CHILD)
++        real = subprocess.Popen
++        with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
++            self.engine = ProcessEngine("fake", ["--lora-root", str(self.root)])
++        self.addCleanup(self.engine.close)
++        self.svc = Service(self.engine, ByteTokenizer(), ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        httpd = serve(self.svc, port=0)
++        self.addCleanup(httpd.server_close)
++        self.addCleanup(httpd.shutdown)
++        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
++
++    def call(self, path, body=None, expect=200, generation=None):
++        data = json.dumps(body).encode() if body is not None else None
++        req = urllib.request.Request(self.base + path, data=data, headers={"Content-Type": "application/json"})
++        try:
++            response = urllib.request.urlopen(req, timeout=15)
++        except urllib.error.HTTPError as error:
++            response = error
++        with response:
++            payload = response.read()
++            self.assertEqual(response.status, expect, payload)
++            if generation is not None:
++                self.assertEqual(response.headers.get("X-LoRA-Generation"), str(generation))
++            if response.headers.get_content_type() == "text/event-stream":
++                return payload
++            return json.loads(payload)
++
++    def test_select_text_chat_raw_ids_and_base(self):
++        a = self.call(LOAD, {"lora_name": "A"})
++        b = self.call(LOAD, {"lora_name": "B"})
++        self.assertEqual(a, {"lora_name": "A", "generation": 1})
++        self.assertEqual(self.call(LIST)["data"], [a, b])
++        chat = {"messages": [{"role": "user", "content": "hello"}], "enable_thinking": False,
++                "lora": "A", "max_tokens": 1}
++        self.assertEqual(self.call(CHAT, chat, generation=1)["choices"][0]["message"]["content"], "A")
++        for text_mode in (True, False):
++            self.engine.info["text_prompt"] = int(text_mode)
++            for name, result in (("A", "A"), ("B", "B"), (None, "_"), ("A", "A")):
++                out = self.call(RAW, {"prompt": "same", "max_tokens": 1, "lora": name})
++                self.assertEqual(out["choices"][0]["text"], result)
++        self.assertEqual(self.call(RAW, {"prompt": "same", "max_tokens": 1})["choices"][0]["text"], "_")
++        self.call(LOAD, {"lora_name": "A"}, 400)
++        self.assertEqual(self.call(UNLOAD, {"lora_name": "A"}), a)
++        self.call(RAW, {"prompt": "same", "lora": "A"}, 400)
++        self.assertGreater(self.call(LOAD, {"lora_name": "A"})["generation"], b["generation"])
++
++    def test_refusals_do_not_register_or_fall_back(self):
++        for name in ("", "..", "x/y", "x\\y", "/tmp", "a\nb", "x.", "A" * 65, "https://example.com", 12, "invalid"):
++            self.call(LOAD, {"lora_name": name}, 400)
++        self.call(LOAD, {"lora_name": "A", "lora_path": "/tmp"}, 400)
++        self.assertEqual(self.call(LIST)["data"], [])
++        self.call(RAW, {"prompt": "hi", "_lora": 1}, 400)
++        self.call(RAW, {"prompt": "hi", "lora": "unknown", "stream": True}, 400)
++        self.call(RAW, {"prompt": "hi", "lora": {"name": "A"}}, 400)
++        self.call(LOAD, {"lora_name": "A"})
++        for path in ("/v1/responses", "/v1/messages", "/api/v1/generate"):
++            self.call(path, {"lora": "A", "prompt": "hi"}, 400)
++        media = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
++        err = self.call(CHAT, {"lora": "A", "messages": [{"role": "user", "content": media}]}, 400)
++        self.assertIn("text only", err["error"]["message"])
++        self.assertEqual(self.svc.lora.users, {})
++        del self.engine.info["lora"]
++        self.call(RAW, {"prompt": "hi", "lora": "A"}, 400)
++        self.call(LOAD, {"lora_name": "B"}, 400)
++
++    def test_links_outside_root_are_not_followed(self):
++        outside = self.root.parent / "outside"
++        outside.write_bytes(b"not an adapter")
++        f = self.root / "A" / "adapter_model.safetensors"
++        f.unlink()
++        try:
++            f.symlink_to(outside)
++            (self.root / "link").symlink_to(self.root.parent, target_is_directory=True)
++        except OSError as e:
++            self.skipTest(str(e))
++        self.call(LOAD, {"lora_name": "A"}, 400)
++        self.call(LOAD, {"lora_name": "link"}, 400)
++        self.assertEqual(self.call(LIST)["data"], [])
++
++    def test_control_cannot_mutate_an_active_or_queued_pin(self):
++        self.call(LOAD, {"lora_name": "A"})
++        self.call(LOAD, {"lora_name": "B"})
++        with self.svc.lora.pin(self.engine, "A"):
++            self.call(UNLOAD, {"lora_name": "A"}, 409)
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            active = pool.submit(self.call, RAW, {"prompt": "hold", "stream": True, "max_tokens": 1, "lora": "A"})
++            try:
++                end = time.monotonic() + 5
++                while not (self.root / "held").exists() and time.monotonic() < end:
++                    time.sleep(0.01)
++                self.assertTrue((self.root / "held").exists())
++                waiting = pool.submit(self.call, RAW, {"prompt": "next", "lora": "B", "max_tokens": 1})
++                self.call(UNLOAD, {"lora_name": "A"}, 409)
++                self.call(UNLOAD, {"lora_name": "B"}, 409)
++                self.assertEqual(len(self.call(LIST)["data"]), 2)
++            finally:
++                (self.root / "release").touch()
++            stream = active.result(timeout=5)
++            self.assertIn(b'"text": "A"', stream)
++            self.assertIn(b"data: [DONE]", stream)
++            self.assertEqual(waiting.result(timeout=5)["choices"][0]["text"], "B")
++        self.call(UNLOAD, {"lora_name": "A"})
++
++    def test_process_loss_invalidates_all_generations(self):
++        self.call(LOAD, {"lora_name": "A"})
++        with self.svc.lora.pin(self.engine, "A") as binding:
++            self.engine.gen += 1
++            with self.assertRaises(EngineDied):
++                list(self.engine.generate([1], 1, {REQUEST_KEY: binding}, threading.Event()))
++            self.assertEqual(self.call(LIST)["data"], [])
++            self.call(RAW, {"prompt": "hi", "lora": "A"}, 400)
++
++    def test_unconfirmed_mutation_retires_engine(self):
++        self.call(LOAD, {"lora_name": "wrongack"}, 503)
++        self.assertFalse(self.engine.alive())
++        self.assertEqual(self.call(LIST)["data"], [])
+diff --git a/serve/tests/test_openapi.py b/serve/tests/test_openapi.py
+index b32700c..3f8cb20 100644
+--- a/serve/tests/test_openapi.py
++++ b/serve/tests/test_openapi.py
+@@ -20,7 +20,7 @@ TEMPLATE = ROOT / "serve/chat_template.jinja"
+ COVERED = set(POST_ONLY_PATHS) | {
+     "/v1/models", "/v1/models/{model}", "/health", "/metrics", "/props", "/slots", "/status", "/v1/status",
+     "/v1/load", "/v1/unload", "/sleep", "/wake", "/v1/vram", "/v1/trace", "/v1/cache/clear", "/v1/answer_now",
+-    "/apply-template",
++    "/apply-template", "/v1/lora_adapters",
+ }
+ 
+ 
+diff --git a/serve/tests/test_security.py b/serve/tests/test_security.py
+index eca2033..233b3e8 100644
+--- a/serve/tests/test_security.py
++++ b/serve/tests/test_security.py
+@@ -309,6 +309,7 @@ class OverHttp(unittest.TestCase):
+     def test_control_routes_check_csrf_before_reading_body_and_cap_size(self):
+         self.start()
+         for path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload",
++                     "/v1/load_lora_adapter", "/v1/unload_lora_adapter",
+                      "/api/pricing", "/api/totals-reset", "/v1/vram", "/v1/trace", "/v1/cache/clear"):
+             # non-JSON form POST must get 415 (not 400 from JSON parse)
+             self.assertEqual(self.req("POST", path, b"a=1",
+diff --git a/src/models/qwen4exp/decode/layer_run.cpp b/src/models/qwen4exp/decode/layer_run.cpp
+index e64c7ba..d450bcd 100644
+--- a/src/models/qwen4exp/decode/layer_run.cpp
++++ b/src/models/qwen4exp/decode/layer_run.cpp
+@@ -9,6 +9,7 @@
+ #include "basalt/kernels/elementwise.hpp"
+ #include "basalt/models/qwen4exp/kernels/gdn.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
++#include "basalt/models/qwen4exp/kernels/lora.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+@@ -161,12 +162,15 @@ if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+ // ---- 3. the indexer's RAW key: appended before any norm, pooled later once per block
+ project_bf16(x, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, stream);
+ // ---- 4. K and V, in Q8_K, then norm and rotate K only
++    using models::qwen4exp::lora::Target;
+ SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;    if (!sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;    if (!plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
+ // k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
+ // artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
+ // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
+ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
+     if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
++    if (g.lora && (!g.lora->add(layer, Target::K, x, b.kcur, 1, stream, err) ||
++                   !g.lora->add(layer, Target::V, x, b.vcur, 1, stream, err))) return false;
+     dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
+     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
+ // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
+@@ -201,6 +205,7 @@ if (st.kv_k8v5) {
+ // projection must be chosen by the tensor's own form: an S4 code plane read with a Q8_0 activation would still produce
+ // a plausible vector, off by a percent.
+ if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
++    if (g.lora && !g.lora->add(layer, Target::Q, x, b.q_full, 1, stream, err)) return false;
+ // `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
+ // the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
+ // case A) and needs no kernel.
+@@ -250,7 +255,9 @@ try {
+ } else {
+     s_gemv_q8k_split(b.attn_q8k, p_o.codes, p_o.scales, p_o.offset, out,
+                     g.n_head * g.head_dim, g.n_embd, f_o, stream);
+-}    return true;}
++}
++    return !g.lora || g.lora->add(layer, Target::O, b.attn32, out, 1, stream, err);
++}
+ // ================================ THE DOORBELL ================================
+ namespace {}
+ // namespace
+diff --git a/src/models/qwen4exp/decode/verify/record_qsa.cpp b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+index 7be8b1c..e003fd5 100644
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -15,6 +15,7 @@
+ #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
++#include "basalt/models/qwen4exp/kernels/lora.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+@@ -28,6 +29,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+     using namespace basalt::kernels;
+     const int n = T;
+     float* xm = v_.mixed_;
++    using models::qwen4exp::lora::Target;
+     // ======================= QSA =======================
+     const int64_t qi = qsa_idx[(size_t) l];
+     const QsaState& st = ss.qsa_states[qi];
+@@ -92,7 +94,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+     const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
+     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
+     // attention chunks
+-    const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
++    const bool qhalf = qsaf_wide && !g.lora && !v_.batch_rec_ && N == 2560 &&
+                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
+     // The selection on branches of its own: the indexer key and its appends on one, the indexer query with its norm and
+     // RoPE on another (before V, which only the attention waits for), then the scores and the top-k. They need neither
+@@ -121,6 +123,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+             dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
+                        n, v_.qs_[1]);
+         }
++        if (g.lora && !g.lora->add(l, Target::V, xm, v_.vcur_, n, v_.qs_[1], err)) return false;
+         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
+         {
+             PdlScope pz(pdl, true);
+@@ -151,6 +154,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+             dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
+                        n, v_.qs_[0]);
+         }
++        if (g.lora && !g.lora->add(l, Target::K, xm, v_.kcur_, n, v_.qs_[0], err)) return false;
+         cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
+         {
+             QsaDecKvPost ka = kv_post_args();
+@@ -166,6 +170,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+             else
+                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+         }
++        if (g.lora && !g.lora->add(l, Target::Q, xm, v_.qfull_, n, cs, err)) return false;
+         for (int i = 7; i <= 9; ++i) stamp(l, i);
+         {
+             QsaDecQPost qp1 = q_post_args();
+@@ -195,6 +200,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+     }
++    if (g.lora && (!g.lora->add(l, Target::K, xm, v_.kcur_, n, cs, err) ||
++                   !g.lora->add(l, Target::V, xm, v_.vcur_, n, cs, err))) return false;
+     if (fused_pre || fused_q4) {
+         kv_post(kv_post_args(), cs);
+         stamp(l, 8);
+@@ -247,6 +254,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+                                       IQ * ID, N, IQ * ID, n, cs);
+     }
++    if (g.lora && !g.lora->add(l, Target::Q, xm, v_.qfull_, n, cs, err)) return false;
+     if (fused_pre || fused_q4) {   // the query split, norms, RoPEs (and the rotation, for q4_0) in one launch
+         if (qb || fused_q4) {}   // the indexer query projection ran above
+         else for (int t = 0; t < T; ++t)
+@@ -358,7 +366,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+     PdlScope ps(pdl);   // after the gate kernel
+     if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
+     dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
+-    return true;
++    return !g.lora || g.lora->add(l, Target::O, v_.attn32_, v_.bo_, n, cs, err);
+ }
+ 
+ }  // namespace basalt::core
+diff --git a/src/models/qwen4exp/kernels/lora.cu b/src/models/qwen4exp/kernels/lora.cu
+new file mode 100644
+index 0000000..664d65b
+--- /dev/null
++++ b/src/models/qwen4exp/kernels/lora.cu
+@@ -0,0 +1,214 @@
++#include "basalt/models/qwen4exp/kernels/lora.hpp"
++#include "basalt/models/qwen4exp/decode/layout.hpp"
++#include "basalt/models/qwen4exp/shape.hpp"
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cmath>
++#include <type_traits>
++
++namespace basalt::models::qwen4exp::lora {
++
++// Graphs capture only the address of a slot. The rank, scale and device pointers are read on every replay.
++struct Slot {
++    float* a;
++    float* b;
++    float scale;
++    int rank;
++};
++
++namespace {
++constexpr int kLayers = 40, kInterval = 4, kTargets = 4, kSlots = kLayers / kInterval * kTargets;
++constexpr int kRank = 128, kRows = 256, kThreads = 128;
++constexpr int kHidden = kA3b.embd, kAttention = kA3b.value(), kKv = 2 * 256;
++
++int slot_of(int64_t layer, Target target) {
++    if (layer < 0 || layer >= kLayers || layer % kInterval != kInterval - 1 || (unsigned) target >= kTargets)
++        return -1;
++    return (int) (layer / kInterval) * kTargets + (int) target;
++}
++int inputs(Target t) { return t == Target::O ? kAttention : kHidden; }
++int outputs(Target t) { return t == Target::Q ? 2 * kAttention : t == Target::O ? kHidden : kKv; }
++
++bool check(cudaError_t status, const char* op, std::string& err) {
++    if (status == cudaSuccess) return true;
++    err = std::string("QSA LoRA: ") + op + ": " + cudaGetErrorString(status);
++    return false;
++}
++
++__device__ __forceinline__ float warp_sum(float val) {
++    for (int d = 16; d; d >>= 1) val += __shfl_down_sync(0xffffffff, val, d);
++    return val;
++}
++
++// One block per row and rank. The reduction order is independent of the window and row number.
++template <class X>
++__device__ void shrink(const Slot& slot, const X* x, float* z, int in, int r, int row, int t) {
++    if (r >= slot.rank) return;
++    const float* a = slot.a + r * in;
++    x += row * in;
++    float sum = 0;
++    for (int i = t; i < in; i += kThreads) {
++        float xi;
++        if constexpr (std::is_same_v<X, float>) xi = x[i];
++        else xi = __half2float(__ushort_as_half(x[i]));
++        sum = fmaf(a[i], xi, sum);
++    }
++    sum = warp_sum(sum);
++    __shared__ float partial[kThreads / 32];
++    if ((t & 31) == 0) partial[t / 32] = sum;
++    __syncthreads();
++    if (t < 32) {
++        sum = warp_sum(t < kThreads / 32 ? partial[t] : 0.0f);
++        if (t == 0) z[row * kRank + r] = sum;
++    }
++}
++
++template <class X>
++__global__ void shrink_kernel(const Slot* slot, const X* x, float* z, int in) {
++    shrink(*slot, x, z, in, blockIdx.x, blockIdx.y, threadIdx.x);
++}
++
++// A warp owns a whole output. No atomics, no writes at all on a base or untargeted projection.
++template <class Y>
++__device__ void expand(const Slot& slot, const float* z, Y* y, int out, int col, int row, int lane) {
++    if (!slot.rank || col >= out) return;
++    const float* b = slot.b + col * slot.rank;
++    float sum = 0;
++    for (int i = lane; i < slot.rank; i += 32) sum = fmaf(b[i], z[row * kRank + i], sum);
++    sum = warp_sum(sum);
++    if (lane != 0) return;
++    Y& v = y[row * out + col];
++    if constexpr (std::is_same_v<Y, float>) v = fmaf(slot.scale, sum, v);
++    else {
++        const float base = __bfloat162float(__ushort_as_bfloat16(v));
++        v = __bfloat16_as_ushort(__float2bfloat16_rn(fmaf(slot.scale, sum, base)));
++    }
++}
++
++template <class Y>
++__global__ void expand_kernel(const Slot* slot, const float* z, Y* y, int out) {
++    expand(*slot, z, y, out, (blockIdx.x * kThreads + threadIdx.x) / 32, blockIdx.y, threadIdx.x & 31);
++}
++}  // namespace
++
++size_t Device::bytes(const Adapter& adapter) {
++    size_t n = 0;
++    for (const auto& p : adapter.projections) n += (p.a.size() + p.b.size()) * sizeof(float);
++    return n;
++}
++
++size_t Device::max_bytes() {
++    size_t n = 0;
++    for (Target t : {Target::Q, Target::K, Target::V, Target::O}) n += inputs(t) + outputs(t);
++    return n * kRank * (kLayers / kInterval) * sizeof(float);
++}
++
++size_t Device::overhead() {
++    return kSlots * sizeof(Slot) + kTargets * kRows * kRank * sizeof(float);
++}
++
++Device::~Device() {
++    if (slots_) cudaFree(slots_);
++}
++
++bool Device::init(core::ModelGeometry& g, std::string& err, size_t reserve_bytes) {
++    static_assert(sizeof ranks_ / sizeof *ranks_ == kSlots);
++    if (slots_ || g.lora) {
++        err = "QSA LoRA: already initialized";
++        return false;
++    }
++    if (g.n_layers != kLayers || g.qsa_interval != kInterval || g.n_embd != kHidden ||
++        g.n_head != kA3b.heads || g.head_dim != 256 || g.n_head_kv != 2 || g.idx_key_dim != kA3b.idx_dim ||
++        g.hc_lr != kA3b.lr || g.dense()) {
++        err = "QSA LoRA: expected Qwen4-35B-A3B geometry";
++        return false;
++    }
++    capacity_ = reserve_bytes ? std::min(reserve_bytes, max_bytes()) : max_bytes();
++    if (!check(cudaGetDevice(&device_), "device", err) ||
++        !check(cudaMalloc(&slots_, overhead() + capacity_), "reserve", err) || !bind(nullptr, err))
++        return false;
++    g.lora = this;
++    return true;
++}
++
++bool Device::bind(const Adapter* adapter, std::string& err) {
++    int current = -1;
++    if (!check(cudaGetDevice(&current), "device", err)) return false;
++    if (!slots_ || current != device_) {
++        err = "QSA LoRA: binding on the wrong device or before initialization";
++        return false;
++    }
++    Slot table[kSlots]{};
++    auto* at = reinterpret_cast<float*>(reinterpret_cast<char*>(slots_) + overhead());
++    if (adapter) {
++        if (adapter->projections.empty() || bytes(*adapter) > capacity_) {
++            err = "QSA LoRA: empty adapter or adapter exceeds the reserved memory";
++            return false;
++        }
++        for (const auto& p : adapter->projections) {
++            const int i = slot_of(p.layer, p.target);
++            if (i < 0 || table[i].rank || p.rank < 1 || p.rank > kRank || !(p.scale > 0) || !std::isfinite(p.scale) ||
++                p.in != inputs(p.target) || p.out != outputs(p.target) ||
++                p.a.size() != (size_t) p.rank * p.in || p.b.size() != (size_t) p.rank * p.out) {
++                err = "QSA LoRA: invalid or duplicate projection on layer " + std::to_string(p.layer);
++                return false;
++            }
++            table[i] = {at, at + p.a.size(), p.scale, p.rank};
++            at += p.a.size() + p.b.size();
++        }
++    }
++
++    // The arena is reused in place. Join all model streams before overwriting it, and publish the descriptors
++    // only after the new factors have been copied. Nonblocking streams must also see the new table before replay.
++    ready_ = false;
++    if (!check(cudaDeviceSynchronize(), "join before switch", err)) return false;
++    if (adapter) {
++        for (const auto& p : adapter->projections) {
++            const Slot& slot = table[slot_of(p.layer, p.target)];
++            if (!check(cudaMemcpy(slot.a, p.a.data(), p.a.size() * sizeof(float),
++                                  cudaMemcpyHostToDevice), "upload A", err) ||
++                !check(cudaMemcpy(slot.b, p.b.data(), p.b.size() * sizeof(float),
++                                  cudaMemcpyHostToDevice), "upload B", err))
++                return false;
++        }
++    }
++    if (!check(cudaMemcpy(slots_, table, sizeof table, cudaMemcpyHostToDevice), "publish table", err) ||
++        !check(cudaDeviceSynchronize(), "join after switch", err)) return false;
++    for (int i = 0; i < kSlots; ++i) ranks_[i] = table[i].rank;
++    ready_ = true;
++    return true;
++}
++
++template <class X, class Y>
++bool Device::add(int64_t layer, Target target, const X* x, Y* y, int64_t rows, void* stream, std::string& err) const {
++    const int i = slot_of(layer, target);
++    if (!ready_ || i < 0 || !x || !y || rows <= 0) {
++        err = "QSA LoRA: invalid projection or incomplete binding";
++        return false;
++    }
++    const auto cs = static_cast<cudaStream_t>(stream);
++    cudaStreamCaptureStatus capture{};
++    if (!check(cudaStreamIsCapturing(cs, &capture), "query capture", err)) return false;
++    // A replay may select another adapter or no adapter. Eager execution can skip absent slots.
++    const int rank = capture == cudaStreamCaptureStatusNone ? ranks_[i] : kRank;
++    if (!rank) return true;
++    const int in = inputs(target), out = outputs(target);
++    auto* z = reinterpret_cast<float*>(slots_ + kSlots) + (int) target * kRows * kRank;
++    for (int64_t start = 0; start < rows; start += kRows) {
++        const int n = (int) std::min<int64_t>(rows - start, kRows);
++        shrink_kernel<<<dim3(rank, n), kThreads, 0, cs>>>(slots_ + i, x + start * in, z, in);
++        if (!check(cudaGetLastError(), "shrink", err)) return false;
++        expand_kernel<<<dim3((out * 32 + kThreads - 1) / kThreads, n), kThreads, 0, cs>>>(
++            slots_ + i, z, y + start * out, out);
++        if (!check(cudaGetLastError(), "expand", err)) return false;
++    }
++    return true;
++}
++
++template bool Device::add(int64_t, Target, const float*, float*, int64_t, void*, std::string&) const;
++template bool Device::add(int64_t, Target, const uint16_t*, float*, int64_t, void*, std::string&) const;
++template bool Device::add(int64_t, Target, const uint16_t*, uint16_t*, int64_t, void*, std::string&) const;
++
++}  // namespace basalt::models::qwen4exp::lora
+diff --git a/src/models/qwen4exp/load/context.hpp b/src/models/qwen4exp/load/context.hpp
+index e7b4edf..4f1ae99 100644
+--- a/src/models/qwen4exp/load/context.hpp
++++ b/src/models/qwen4exp/load/context.hpp
+@@ -9,6 +9,8 @@
+ #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+ #include "basalt/models/qwen4exp/decode/dmtp.hpp"
+ 
++namespace basalt::models::qwen4exp::lora { class Bank; }
++
+ namespace basalt::models::qwen4exp::generate {
+ 
+ // Startup phases keep their resources on the stack until the following phases return.
+@@ -41,6 +43,7 @@ struct Context {
+     std::string* err = nullptr;
+     double* main_link_gbps = nullptr;
+     basalt::core::ModelGeometry* g = nullptr;
++    lora::Bank* lora_bank = nullptr;
+     int64_t* K = nullptr;
+     std::set<std::string>* skip = nullptr;
+     std::vector<std::pair<int32_t, int32_t>>* profile = nullptr;
+diff --git a/src/models/qwen4exp/load/dispatch.cpp b/src/models/qwen4exp/load/dispatch.cpp
+index 9af4efa..94d27ed 100644
+--- a/src/models/qwen4exp/load/dispatch.cpp
++++ b/src/models/qwen4exp/load/dispatch.cpp
+@@ -18,6 +18,7 @@ int dispatch(Context& context) {
+     auto& err = *context.err;
+     auto& main_link_gbps = *context.main_link_gbps;
+     auto& g = *context.g;
++    auto* lora_bank = context.lora_bank;
+     auto& K = *context.K;
+     auto& profile = *context.profile;
+     auto& peer_hot_share = *context.peer_hot_share;
+@@ -165,6 +166,7 @@ int dispatch(Context& context) {
+             .err = err,
+             .main_link_gbps = main_link_gbps,
+             .g = g,
++            .lora_bank = lora_bank,
+             .K = K,
+             .profile = profile,
+             .peer_hot_share = peer_hot_share,
+diff --git a/src/models/qwen4exp/load/model.cpp b/src/models/qwen4exp/load/model.cpp
+index 72d5229..21d10d8 100644
+--- a/src/models/qwen4exp/load/model.cpp
++++ b/src/models/qwen4exp/load/model.cpp
+@@ -3,6 +3,8 @@
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "models/qwen4exp/meta.hpp"
+ #include "context.hpp"
++#include "../lora/bank.hpp"
++#include <optional>
+ 
+ namespace basalt::models::qwen4exp::generate {
+ 
+@@ -49,6 +51,16 @@ int model(Context& context) {
+         }
+         basalt::kernels::rope_scaling_set(rope_cfg);
+     }
++    std::optional<lora::Bank> lora_bank;
++    if (o.serve && !o.lora_root.empty()) {
++        if (shape_of(g) != kA3bShape || g.n_layers != 40 || g.n_expert != 256 ||
++            o.gpus.mode != basalt::program::GpuMode::One || o.batch > 1) {
++            return fatal_start_error("runtime LoRA requires Qwen4-35B-A3B on one GPU with --max-running 1");
++        }
++        lora_bank.emplace();
++        if (!lora_bank->init(g, err)) return fatal_start_error("runtime LoRA: " + err);
++        context.lora_bank = &*lora_bank;
++    }
+     basalt::core::LoadPlan reads;
+     std::vector<std::function<bool(std::string&)>> after;
+     basalt::core::Loader loader;
+diff --git a/src/models/qwen4exp/lora/bank.cpp b/src/models/qwen4exp/lora/bank.cpp
+new file mode 100644
+index 0000000..6d4c006
+--- /dev/null
++++ b/src/models/qwen4exp/lora/bank.cpp
+@@ -0,0 +1,70 @@
++#include "bank.hpp"
++
++#include <exception>
++#include <utility>
++
++namespace basalt::models::qwen4exp::lora {
++
++bool Bank::init(core::ModelGeometry& g, std::string& err) {
++    return device_.init(g, err);
++}
++
++bool Bank::load(std::uint64_t generation, const std::string& dir, std::string& err) {
++    if (generation == 0 || entries_.contains(generation)) {
++        err = "LoRA generation is reserved or already loaded";
++        return false;
++    }
++    if (entries_.size() == kAdapters) {
++        err = "LoRA registry is full (maximum 8 generations)";
++        return false;
++    }
++    try {
++        Adapter adapter;
++        if (!load_peft(dir, adapter, err)) return false;
++        const std::size_t bytes = Device::bytes(adapter);
++        if (bytes == 0 || bytes > Device::max_bytes() || bytes > kHostBytes - host_bytes_) {
++            err = "LoRA exceeds the configured adapter memory budget";
++            return false;
++        }
++        entries_.emplace(generation, Entry{std::move(adapter), bytes});
++        host_bytes_ += bytes;
++        return true;
++    } catch (const std::exception& e) {
++        err = std::string("cannot load LoRA: ") + e.what();
++        return false;
++    }
++}
++
++bool Bank::unload(std::uint64_t generation, std::string& err) {
++    const auto it = entries_.find(generation);
++    if (it == entries_.end()) {
++        err = "LoRA generation is not loaded";
++        return false;
++    }
++    if (!selected_ || *selected_ == generation) {
++        err = "cannot unload a bound LoRA generation";
++        return false;
++    }
++    host_bytes_ -= it->second.bytes;
++    entries_.erase(it);
++    return true;
++}
++
++bool Bank::select(std::uint64_t generation, std::string& err) {
++    const Adapter* adapter = nullptr;
++    if (generation != 0) {
++        const auto it = entries_.find(generation);
++        if (it == entries_.end()) {
++            err = "LoRA generation is not loaded";
++            return false;
++        }
++        adapter = &it->second.adapter;
++    }
++    if (selected_ && *selected_ == generation) return true;
++    selected_.reset();
++    if (!device_.bind(adapter, err)) return false;
++    selected_ = generation;
++    return true;
++}
++
++}  // namespace basalt::models::qwen4exp::lora
+diff --git a/src/models/qwen4exp/lora/bank.hpp b/src/models/qwen4exp/lora/bank.hpp
+new file mode 100644
+index 0000000..4303cde
+--- /dev/null
++++ b/src/models/qwen4exp/lora/bank.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include "basalt/models/qwen4exp/kernels/lora.hpp"
++#include "basalt/models/qwen4exp/lora/peft.hpp"
++
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <string>
++
++namespace basalt::models::qwen4exp::lora {
++
++// Owned by one startup and called by its single-slot serving thread after the previous request has drained.
++class Bank {
++public:
++    bool init(core::ModelGeometry& g, std::string& err);
++    bool load(std::uint64_t generation, const std::string& dir, std::string& err);
++    bool unload(std::uint64_t generation, std::string& err);
++    bool select(std::uint64_t generation, std::string& err);
++
++private:
++    static constexpr std::size_t kHostBytes = 512u << 20;
++    static constexpr std::size_t kAdapters = 8;
++    Device device_;
++    struct Entry {
++        Adapter adapter;
++        std::size_t bytes;
++    };
++    std::map<std::uint64_t, Entry> entries_;
++    std::size_t host_bytes_ = 0;
++    std::optional<std::uint64_t> selected_{0};
++};
++
++}  // namespace basalt::models::qwen4exp::lora
+diff --git a/src/models/qwen4exp/lora/peft.cpp b/src/models/qwen4exp/lora/peft.cpp
+new file mode 100644
+index 0000000..9d7ab1a
+--- /dev/null
++++ b/src/models/qwen4exp/lora/peft.cpp
+@@ -0,0 +1,318 @@
++// QSA LoRA import. Validate the entire manifest before allocating or decoding the first matrix.
++#include "basalt/models/qwen4exp/lora/peft.hpp"
++
++#include "basalt/artifact/dequant.hpp"
++#include "basalt/models/qwen4exp/shape.hpp"
++#include "../../../program/grammar/json_value.hpp"
++
++#include <algorithm>
++#include <bit>
++#include <charconv>
++#include <cmath>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <set>
++#include <stdexcept>
++#include <string_view>
++#include <utility>
++
++namespace basalt::models::qwen4exp::lora {
++namespace {
++
++using Json = program::grammar::JsonValue;
++using Type = Json::Type;
++using View = std::string_view;
++using Path = std::filesystem::path;
++static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
++
++void require(bool ok, const std::string& why) {
++    if (!ok) throw std::runtime_error(why);
++}
++
++// The grammar reader preserves every key. Reject duplicates after unescaping (including in metadata),
++// invalid Unicode and unescaped controls, which are not errors for the grammar reader.
++bool utf8(View text) {
++    for (size_t i = 0; i < text.size();) {
++        const auto first = (uint8_t) text[i++];
++        if (first < 128) continue;
++        if (first < 0xc2 || first > 0xf4) return false;
++        const int n = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
++        uint32_t cp = first & (0x3fU >> n);
++        for (int j = 0; j < n; ++j) {
++            if (i == text.size() || (text[i] & 0xc0) != 0x80) return false;
++            cp = (cp << 6) | (text[i++] & 0x3f);
++        }
++        if ((n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) || (cp >= 0xd800 && cp <= 0xdfff) ||
++            cp > 0x10ffff) return false;
++    }
++    return true;
++}
++
++void check_json(const Json& value) {
++    if (value.is(Type::String)) require(utf8(value.s), "invalid UTF-8 in JSON");
++    std::set<View> seen;
++    for (const auto& [key, child] : value.members) {
++        require(utf8(key) && seen.insert(key).second, "invalid or duplicate JSON key");
++        check_json(child);
++    }
++    for (const auto& child : value.items) check_json(child);
++}
++
++Json read_json(std::ifstream& file, uint64_t bytes, bool header) {
++    require(bytes > 0 && bytes <= 256 * 1024, "invalid JSON size (limit 256 KiB)");
++    std::string text((size_t) bytes, '\0');
++    require(bool(file.read(text.data(), (std::streamsize) bytes)), "truncated JSON");
++    if (header) require(text.front() == '{', "invalid safetensors header");
++    bool quoted = false;
++    for (size_t i = 0; i < text.size(); ++i) {
++        if (quoted && text[i] == '\\') ++i;
++        else if (text[i] == '"') quoted = !quoted;
++        else if (quoted && (uint8_t) text[i] < 32) throw std::runtime_error("unescaped control in JSON");
++    }
++    Json obj;
++    std::string err;
++    if (!program::grammar::JsonReader::parse(text, obj, err)) throw std::runtime_error(err);
++    require(obj.is(Type::Object), "expected a JSON object");
++    check_json(obj);
++    return obj;
++}
++
++std::ifstream open_file(const Path& dir, const char* name, uint64_t& size) {
++    const auto path = dir / name;
++    std::error_code ec;
++    require(std::filesystem::is_regular_file(path, ec), std::string("missing file: ") + name);
++    std::ifstream file(path, std::ios::binary | std::ios::ate);
++    const std::streamoff end = file.tellg();
++    require(end >= 0 && bool(file.seekg(0)), std::string("cannot read ") + name);
++    size = (uint64_t) end;
++    return file;
++}
++
++const Json& field(const Json& obj, const char* name, Type t) {
++    const auto* v = obj.get(name);
++    require(v && v->is(t), std::string("missing or invalid ") + name);
++    return *v;
++}
++
++int64_t number(const Json& j) {
++    int64_t n = 0;
++    require(j.parse_int64(n) && j.s.front() != '-', "expected a nonnegative integer");
++    return n;
++}
++
++int qsa_layer(int64_t n) {
++    require(n >= 0 && n < 40 && n % 4 == 3, "expected a Qwen4-35B-A3B QSA layer (3, 7, ..., 39)");
++    return (int) n;
++}
++
++Target target(View name) {
++    if (name == "q_proj") return Target::Q;
++    if (name == "k_proj") return Target::K;
++    if (name == "v_proj") return Target::V;
++    if (name == "o_proj") return Target::O;
++    throw std::runtime_error("only self_attn q_proj, k_proj, v_proj and o_proj are supported");
++}
++
++struct Config {
++    int rank;
++    float scale;
++    std::set<Target> targets;
++    std::set<int> layers;
++};
++
++Config config(const Path& dir) {
++    uint64_t bytes;
++    auto file = open_file(dir, "adapter_config.json", bytes);
++    const auto obj = read_json(file, bytes, false);
++    require(field(obj, "peft_type", Type::String).s == "LORA", "expected peft_type=LORA");
++    if (const auto* base = obj.get("base_model_name_or_path"); base && !base->is(Type::Null)) {
++        auto id = base->s;
++        for (char& c : id) {
++            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
++            if (c == '\\') c = '/';
++        }
++        while (!id.empty() && id.back() == '/') id.pop_back();
++        require(base->is(Type::String) && (id == "qwen4-35b-a3b" || id.ends_with("/qwen4-35b-a3b") ||
++                id.find("models--qwen--qwen4-35b-a3b/snapshots/") != std::string::npos),
++                "base_model_name_or_path is not Qwen4-35B-A3B");
++    }
++    if (const auto* b = obj.get("bias")) require(b->s == "none", "LoRA bias is unsupported");
++    if (const auto* init = obj.get("init_lora_weights"))
++        require(init->is(Type::Bool) || init->s == "gaussian", "unsupported init_lora_weights (requires original base)");
++    for (const auto& [key, v] : obj.members) {
++        if (key.starts_with("use_") || key == "fan_in_fan_out" || key == "lora_bias" || key == "ensure_weight_tying") {
++            if (!v.is(Type::Null) && !(v.is(Type::Bool) && !v.b))
++                throw std::runtime_error("unsupported LoRA flag: " + Json::quote(key.substr(0, 64)));
++        }
++    }
++    for (const char* key : {"rank_pattern", "alpha_pattern", "modules_to_save", "target_parameters", "layer_replication",
++                            "alora_invocation_tokens", "trainable_token_indices", "exclude_modules", "arrow_config",
++                            "kasa_config", "monteclora_config", "velora_config", "astra_config", "loftq_config",
++                            "corda_config", "megatron_config"}) {
++        const auto* v = obj.get(key);
++        require(!v || v->is(Type::Null) || (v->is(Type::Object) && v->members.empty()) ||
++                (v->is(Type::Array) && v->items.empty()), std::string("unsupported ") + key);
++    }
++    Config c{};
++    const auto rank = number(field(obj, "r", Type::Number));
++    require(rank > 0 && rank <= 128, "LoRA rank must be in [1,128]");
++    c.rank = (int) rank;
++    const auto& text = field(obj, "lora_alpha", Type::Number).s;
++    float alpha = 0;
++    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), alpha);
++    c.scale = alpha / (float) rank;
++    require(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() &&
++            std::isfinite(c.scale) && c.scale > 0, "invalid lora_alpha");
++    for (const auto& module : field(obj, "target_modules", Type::Array).items) {
++        View name = module.s;
++        if (name.starts_with("self_attn.")) name.remove_prefix(View("self_attn.").size());
++        require(c.targets.insert(target(name)).second, "duplicate target_modules entry");
++    }
++    require(!c.targets.empty(), "empty target_modules");
++    if (const auto* pattern = obj.get("layers_pattern"))
++        require(pattern->is(Type::Null) || pattern->s == "layers", "unsupported layers_pattern");
++    if (const auto* layers = obj.get("layers_to_transform"); layers && !layers->is(Type::Null)) {
++        if (layers->is(Type::Number)) c.layers.insert(qsa_layer(number(*layers)));
++        else {
++            require(layers->is(Type::Array) && !layers->items.empty(), "invalid layers_to_transform");
++            for (const auto& l : layers->items)
++                require(c.layers.insert(qsa_layer(number(l))).second, "duplicate layers_to_transform entry");
++        }
++    }
++    return c;
++}
++
++bool strip(View& s, View token) {
++    if (!s.starts_with(token)) return false;
++    s.remove_prefix(token.size());
++    return true;
++}
++
++using Key = std::pair<int, Target>;
++
++Key tensor_key(View name, bool& is_a, View& prefix) {
++    auto s = name;
++    strip(s, "base_model.model.");
++    strip(s, "model.");
++    strip(s, "language_model.");
++    require(strip(s, "layers."), "unknown tensor prefix (expected text layers)");
++    auto root = name.substr(0, name.size() - s.size());
++    require(prefix.empty() || prefix == root, "mixed tensor prefixes");
++    prefix = root;
++    int layer = 0;
++    const auto result = std::from_chars(s.data(), s.data() + s.size(), layer);
++    require(result.ec == std::errc{} && s.front() != '0', "invalid tensor layer");
++    s.remove_prefix((size_t) (result.ptr - s.data()));
++    require(strip(s, ".self_attn."), "only QSA self_attn tensors are supported");
++    const auto dot = s.find('.');
++    require(dot != View::npos, "missing LoRA factor");
++    const Target t = target(s.substr(0, dot));
++    s.remove_prefix(dot);
++    is_a = s == ".lora_A.weight";
++    require(is_a || s == ".lora_B.weight", "expected lora_A.weight or lora_B.weight");
++    return {qsa_layer(layer), t};
++}
++
++struct Matrix {
++    int64_t begin, end;
++    View dtype;
++    std::vector<float>* dst;
++};
++
++Matrix matrix(const Json& desc, Projection& p, bool a) {
++    require(desc.is(Type::Object) && desc.members.size() == 3, "invalid safetensors descriptor");
++    const View dtype = field(desc, "dtype", Type::String).s;
++    require(dtype == "F16" || dtype == "BF16" || dtype == "F32", "expected F16, BF16 or F32");
++    const auto& shape = field(desc, "shape", Type::Array).items;
++    const int rows = a ? p.rank : p.out, cols = a ? p.in : p.rank;
++    require(shape.size() == 2 && number(shape[0]) == rows && number(shape[1]) == cols,
++            "wrong tensor shape: expected [" + std::to_string(rows) + "," + std::to_string(cols) + "]");
++    const auto& offsets = field(desc, "data_offsets", Type::Array).items;
++    require(offsets.size() == 2, "invalid data_offsets");
++    Matrix m{number(offsets[0]), number(offsets[1]), dtype, a ? &p.a : &p.b};
++    require(m.end - m.begin == rows * cols * (dtype == "F32" ? 4 : 2), "tensor byte count does not match shape");
++    return m;
++}
++
++void read_matrix(std::ifstream& f, const Matrix& m) {
++    const auto bytes = (size_t) (m.end - m.begin);
++    auto& dst = *m.dst;
++    dst.resize(bytes / (m.dtype == "F32" ? 4 : 2));
++    if (m.dtype == "F32") {
++        require(bool(f.read(reinterpret_cast<char*>(dst.data()), (std::streamsize) bytes)), "truncated F32 data");
++    } else {
++        std::vector<uint16_t> buf(dst.size());
++        require(bool(f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) bytes)), "truncated 16-bit data");
++        std::transform(buf.begin(), buf.end(), dst.begin(), m.dtype == "F16" ? fp16_to_fp32 : bf16_to_fp32);
++    }
++    for (float x : dst) if (!std::isfinite(x)) throw std::runtime_error("nonfinite LoRA weight");
++}
++
++Adapter weights(const Path& dir, const Config& c) {
++    uint64_t bytes, n = 0;
++    auto file = open_file(dir, "adapter_model.safetensors", bytes);
++    require(bytes >= sizeof n && bool(file.read(reinterpret_cast<char*>(&n), sizeof n)) && n <= bytes - sizeof n,
++            "invalid header size");
++    const auto header = read_json(file, n, true);
++    std::map<Key, Projection> pairs;
++    std::set<Target> present;
++    std::vector<Matrix> matrices;
++    View prefix;
++    for (const auto& [name, desc] : header.members) {
++        if (name == "__metadata__") {
++            require(desc.is(Type::Object), "invalid safetensors metadata");
++            for (const auto& kv : desc.members) require(kv.second.is(Type::String), "non-string metadata");
++            continue;
++        }
++        bool a = false;
++        const auto key = tensor_key(name, a, prefix);
++        const auto [layer, t] = key;
++        require(c.targets.count(t) && (c.layers.empty() || c.layers.count(layer)), "tensor not declared by config");
++        auto& p = pairs[key];
++        p.layer = layer;
++        p.target = t;
++        p.rank = c.rank;
++        p.scale = c.scale;
++        p.in = t == Target::O ? kA3b.value() : kA3b.embd;
++        p.out = t == Target::Q ? 2 * kA3b.value() : t == Target::O ? kA3b.embd : 2 * 256;
++        try {
++            matrices.push_back(matrix(desc, p, a));
++        } catch (const std::runtime_error& e) {
++            throw std::runtime_error(name + ": " + e.what());
++        }
++        present.insert(t);
++    }
++    // A single prefix, canonical decimal layer indices and unique JSON keys leave at most one A and one B per pair.
++    require(present == c.targets && matrices.size() == pairs.size() * 2 &&
++            (c.layers.empty() || pairs.size() == c.layers.size() * c.targets.size()), "missing LoRA factor or target");
++    std::sort(matrices.begin(), matrices.end(), [](const Matrix& x, const Matrix& y) { return x.begin < y.begin; });
++    int64_t end = 0;
++    for (const auto& m : matrices) {
++        require(m.begin == end, "gap or overlap in safetensors data");
++        end = m.end;
++    }
++    require((uint64_t) end == bytes - sizeof n - n, "truncated or trailing safetensors data");
++    for (const auto& m : matrices) read_matrix(file, m);
++    Adapter adapter;
++    for (auto& pair : pairs) adapter.projections.push_back(std::move(pair.second));
++    return adapter;
++}
++
++}  // namespace
++
++bool load_peft(const std::string& directory, Adapter& out, std::string& err) {
++    try {
++        require(!directory.empty() && directory.find('\0') == std::string::npos, "invalid adapter directory");
++        const Path dir(std::u8string(directory.begin(), directory.end()));
++        out = weights(dir, config(dir));
++        err.clear();
++        return true;
++    } catch (const std::exception& e) {
++        err = std::string("LoRA: ") + e.what();
++        return false;
++    }
++}
++
++}  // namespace basalt::models::qwen4exp::lora
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index 7fdc391..8c77040 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -4,6 +4,7 @@
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
++#include "basalt/models/qwen4exp/kernels/lora.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+@@ -44,6 +45,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
+                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
+     };
++    using models::qwen4exp::lora::Target;
++    auto adapt_qkv = [&](auto* q, auto* k, auto* value) {
++        return !g.lora || (g.lora->add(v.layer(), Target::Q, m.mixed_h, q, T, m.cs, err) &&
++                           g.lora->add(v.layer(), Target::K, m.mixed_h, k, T, m.cs, err) &&
++                           g.lora->add(v.layer(), Target::V, m.mixed_h, value, T, m.cs, err));
++    };
+     if (m.qsa_bf16) {
+         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
+         // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
+@@ -54,6 +61,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                      : indexer_bf16()))
+             return false;
++        if (!adapt_qkv(m.Qfb, m.Kb, m.Vb)) return false;
+         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+                   basalt::kernels::rope_scaling(), m.cs);
+     } else {
+@@ -69,6 +77,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+                             : indexer_bf16())) {
+             return false;
+         }
++        if (!adapt_qkv(m.Qf, m.Kc, m.Vc)) return false;
+         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+                   basalt::kernels::rope_scaling(), m.cs);
+     }
+@@ -297,6 +306,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
+                     i8::Epilogue::StoreBF16))
+         return false;
++    // The union kernel writes attn_h even when it also emits an int8 plane for the base projection.
++    if (g.lora && !g.lora->add(v.layer(), Target::O, m.attn_h, m.bo, T, m.cs, err)) return false;
+     ++qsa_index;
+     return true;
+ }
+diff --git a/src/models/qwen4exp/qwen4exp.cmake b/src/models/qwen4exp/qwen4exp.cmake
+index 469f3eb..aeb19dc 100644
+--- a/src/models/qwen4exp/qwen4exp.cmake
++++ b/src/models/qwen4exp/qwen4exp.cmake
+@@ -62,6 +62,18 @@ add_library(model_qwen4exp_kernels STATIC
+   src/models/qwen4exp/kernels/hc8_gr.cu
+   src/models/qwen4exp/kernels/dmtp_ops.cu
+ )
++# The graph-stable LoRA kernels and their synthetic test have no dependency on the rest of the model.
++add_library(model_qwen4exp_lora_kernels STATIC src/models/qwen4exp/kernels/lora.cu)
++target_include_directories(model_qwen4exp_lora_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
++target_link_libraries(model_qwen4exp_lora_kernels PUBLIC ${_gpu_runtime_target})
++target_link_libraries(model_qwen4exp_kernels PUBLIC model_qwen4exp_lora_kernels)
++if(BUILD_TESTING)
++  add_executable(qsa_lora_parity tests/models/qwen4exp/kernels/qsa_lora_parity.cpp)
++  target_include_directories(qsa_lora_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
++  target_link_libraries(qsa_lora_parity PRIVATE model_qwen4exp_lora_kernels)
++  basalt_gpu_test(NAME qsa_lora_parity COMMAND qsa_lora_parity)
++  set_tests_properties(qsa_lora_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
++endif()
+ # the v3 prompt attention and the decode attention (its NVFP4 tile decode) build in their own small static library for the arch-specific target, so its NVFP4 codes
+ # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
+ # links it PUBLIC, so qsa_prompt_attn_parity and the engine still find it. It links kernels and kernels_cpu;
+diff --git a/src/models/qwen4exp/serve/commands.cpp b/src/models/qwen4exp/serve/commands.cpp
+index 49cf262..f50f721 100644
+--- a/src/models/qwen4exp/serve/commands.cpp
++++ b/src/models/qwen4exp/serve/commands.cpp
+@@ -4,6 +4,7 @@
+ #include "models/qwen4exp/adapter.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "session.hpp"
++#include "../lora/bank.hpp"
+ #include "basalt/model/batch_check.hpp"
+ #include "basalt/vision/ffmpeg_api.hpp"
+ #include "../../../program/tokenizer/unicode_flags.hpp"
+@@ -11,6 +12,33 @@
+ 
+ namespace basalt::models::qwen4exp::serve {
+ 
++bool Session::supports_lora() const { return b_ == 0 && e_.lora_bank != nullptr; }
++
++bool Session::load_lora(uint64_t generation, const std::string& path, std::string& err) {
++    if (!supports_lora()) {
++        err = "runtime LoRA is not enabled for this engine";
++        return false;
++    }
++    return e_.lora_bank->load(generation, path, err);
++}
++
++bool Session::unload_lora(uint64_t generation, std::string& err) {
++    if (!supports_lora()) {
++        err = "runtime LoRA is not enabled for this engine";
++        return false;
++    }
++    return e_.lora_bank->unload(generation, err);
++}
++
++bool Session::set_lora(uint64_t generation, std::string& err) {
++    if (!supports_lora()) {
++        if (generation == 0) return true;
++        err = "runtime LoRA is not enabled for this engine";
++        return false;
++    }
++    return e_.lora_bank->select(generation, err);
++}
++
+ int64_t Engine::gpu_slots() const {
+     int64_t n = xcache.slots();
+     for (const auto& st : stages) n += st->cache.slots();
+diff --git a/src/models/qwen4exp/serve/runtime_figures.hpp b/src/models/qwen4exp/serve/runtime_figures.hpp
+index b25778f..7a5c9ec 100644
+--- a/src/models/qwen4exp/serve/runtime_figures.hpp
++++ b/src/models/qwen4exp/serve/runtime_figures.hpp
+@@ -24,6 +24,8 @@ namespace basalt::kernels { class PleTable; }
+ namespace basalt::kernels::cpu { class ExpertPool; }
+ namespace basalt::vision { class CudaEncoder; }
+ 
++namespace basalt::models::qwen4exp::lora { class Bank; }
++
+ namespace basalt::models::qwen4exp {
+ struct Options;
+ namespace serve {
+@@ -69,6 +71,7 @@ struct Context {
+     std::string& err;
+     double& main_link_gbps;
+     basalt::core::ModelGeometry& g;
++    lora::Bank* lora_bank;
+     int64_t& K;
+     std::vector<std::pair<int32_t, int32_t>>& profile;
+     double& peer_hot_share;
+diff --git a/src/models/qwen4exp/serve/session.hpp b/src/models/qwen4exp/serve/session.hpp
+index 88b4780..69e8e01 100644
+--- a/src/models/qwen4exp/serve/session.hpp
++++ b/src/models/qwen4exp/serve/session.hpp
+@@ -24,6 +24,10 @@ public:
+     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
+     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
+     basalt::model::Result prepare() override;
++    bool supports_lora() const override;
++    bool load_lora(uint64_t generation, const std::string& path, std::string& err) override;
++    bool unload_lora(uint64_t generation, std::string& err) override;
++    bool set_lora(uint64_t generation, std::string& err) override;
+     int batch_rows() const override;
+     int batch_capacity() const override;
+     int round_rows(int slots) const override;
+diff --git a/src/program/cli/arguments.cpp b/src/program/cli/arguments.cpp
+index 0615524..0dc1d47 100644
+--- a/src/program/cli/arguments.cpp
++++ b/src/program/cli/arguments.cpp
+@@ -1,4 +1,5 @@
+ #include "arguments.hpp"
++#include "../serve/lora.hpp"
+ #include "help.hpp"
+ #include "tokens.hpp"
+ 
+@@ -199,6 +200,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
+     case Flag::trace_dir: diag.trace_dir = text; break;
+     case Flag::stop_eos: o.stop_eos = true; break;
+     case Flag::serve: o.serve = true; break;
++    case Flag::lora_root:
++        if (text.empty()) { basalt::log::error("basalt", "--lora-root needs an absolute directory"); return 2; }
++        o.lora_root = text;
++        break;
+     case Flag::reproducible: o.reproducible = true; break;
+     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
+     case Flag::vision_external: o.vision = true; break;
+@@ -318,6 +323,18 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const
+                                                                        " batches at most " + std::to_string(adapter->max_slots()) + " slots").c_str());
+         return 2;
+     }
++    if (!o.lora_root.empty()) {
++        if ((!o.serve && !o.gpu_plan) || o.max_running > 1 || o.batch > 1 ||
++            !basalt::program::serve::runtime_lora::canonical_root(o.lora_root)) {
++            basalt::log::error("basalt", "--lora-root needs --serve, one running request and an absolute directory");
++            return 2;
++        }
++        // Neither the live prefix nor parked state is keyed by generation. Read from position zero, also
++        // on a return to the base model. Zero these before sizing or opening any cache.
++        o.prompt_cache = 0;
++        o.conversation_cache_mib = o.conversation_cache_disk_mib = o.conversation_cache_prefault_mib = 0;
++        o.conversation_cache_slots = 0;
++    }
+     if (o.stall_seconds < 0) {
+         basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
+         return 2;
+diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
+index 573dd31..ebdba0e 100644
+--- a/src/program/cli/flag_help.inc
++++ b/src/program/cli/flag_help.inc
+@@ -74,6 +74,8 @@
+ "                       (GENI requests)\n"
+ "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"
+ "                       reads, the same math from the last prompt token on, another batch shape's rounding\n"
++"  --lora-root DIR      --serve: trusted absolute directory of local PEFT adapters for Qwen4-35B-A3B.\n"
++"                       One running request; no conversation or prompt cache\n"
+ "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
+ "                       of RAM each; 0 = read every prompt from the start)\n"
+ "  --checkpoint-pool-mib N  --serve: page-locked RAM every slot's checkpoints share, held from the start\n"
+diff --git a/src/program/serve/commands.cpp b/src/program/serve/commands.cpp
+index 3ac369b..3e6da8b 100644
+--- a/src/program/serve/commands.cpp
++++ b/src/program/serve/commands.cpp
+@@ -1,5 +1,6 @@
+ // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
+ #include "state.hpp"
++#include "lora.hpp"
+ #include "sleep_order.hpp"
+ #include "trace_reply.hpp"
+ #include "../cli/tokens.hpp"
+@@ -251,6 +252,14 @@ Flow Runtime::dispatch() {
+         stats_tick(true);   // the cards' expert slots moved
+         return Flow::next;
+     }
++    if (line == "LORA" || line.rfind("LORA ", 0) == 0) {
++        const BusyScope busy_scope("LoRA");
++        const auto reply = asleep || batch_on() ? "LORA ERR engine is asleep or busy"
++            : runtime_lora::change(line, o.lora_root, last_lora_generation, slot_session(0));
++        std::printf("%s\n", reply.c_str());
++        std::fflush(stdout);
++        return Flow::next;
++    }
+     if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
+         clear_conversation_cache();
+         return Flow::next;
+@@ -319,6 +328,12 @@ Flow Runtime::dispatch() {
+     park_prefault_idle_ = false;
+     admit_slot = -1;
+     solo_slot = -1;
++    if (!o.lora_root.empty() && (line.rfind("SGEN", 0) == 0 || line.rfind("BGEN", 0) == 0)) {
++        drop_gent_ref(*this, line.c_str());
++        std::printf("ERR runtime LoRA needs solo requests\n");
++        std::fflush(stdout);
++        return Flow::next;
++    }
+     if (line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0) {   // SGEN <slot> <max_new> ...: a GEN in that slot
+         const bool simg = line.rfind("SGENI ", 0) == 0;
+         char* e1 = nullptr;
+diff --git a/src/program/serve/lora.hpp b/src/program/serve/lora.hpp
+new file mode 100644
+index 0000000..92e20c5
+--- /dev/null
++++ b/src/program/serve/lora.hpp
+@@ -0,0 +1,89 @@
++// src/program/serve/lora.hpp - request keys and local-only adapter control on the solo command stream.
++#pragma once
++
++#include <charconv>
++#include <cstdint>
++#include <filesystem>
++#include <sstream>
++#include <string>
++#include <string_view>
++
++namespace basalt::program::serve::runtime_lora {
++
++inline bool generation(std::string_view text, uint64_t& out) {
++    if (text.empty()) return false;
++    const auto r = std::from_chars(text.data(), text.data() + text.size(), out);
++    return r.ec == std::errc{} && r.ptr == text.data() + text.size() && out != 0;
++}
++
++inline bool valid_name(std::string_view name) {
++    const auto alnum = [](char c) {
++        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
++    };
++    if (name.empty() || name.size() > 64 || !alnum(name.front()) || name.back() == '.') return false;
++    for (char c : name) if (!alnum(c) && c != '-' && c != '_' && c != '.') return false;
++    return true;
++}
++
++inline std::string utf8(const std::filesystem::path& path) {
++    const auto bytes = path.u8string();
++    return {bytes.begin(), bytes.end()};
++}
++
++/// Resolve the operator's root once at startup. The operator owns it and must keep it read-only to clients.
++inline bool canonical_root(std::string& root) {
++    namespace fs = std::filesystem;
++    const fs::path path(std::u8string(root.begin(), root.end()));
++    std::error_code ec;
++    if (!path.is_absolute() || !fs::is_directory(path, ec)) return false;
++    const auto dir = fs::canonical(path, ec);
++    if (ec) return false;
++    root = utf8(dir);
++    return true;
++}
++
++/// The protocol takes a name only, never a path. Reject symlinks, junction escapes and non-regular payloads.
++inline bool directory(const std::string& root, const std::string& name, std::string& out) {
++    namespace fs = std::filesystem;
++    if (root.empty() || !valid_name(name)) return false;
++    const fs::path path = fs::path(std::u8string(root.begin(), root.end())) / name;
++    std::error_code ec;
++    if (!fs::is_directory(fs::symlink_status(path, ec)) || fs::canonical(path, ec) != path || ec) return false;
++    for (const char* file : {"adapter_config.json", "adapter_model.safetensors"}) {
++        const auto item = path / file;
++        if (!fs::is_regular_file(fs::symlink_status(item, ec)) || fs::canonical(item, ec) != item || ec) return false;
++    }
++    out = utf8(path);
++    return true;
++}
++
++/// A validation error can quote untrusted config text. Never let it write another protocol line.
++inline std::string reason(std::string error) {
++    if (error.empty()) return "operation refused";
++    for (char& c : error) if ((unsigned char) c < 32) c = ' ';
++    return error.substr(0, 512);
++}
++
++/// Process between requests only. A retired generation is never reused, even if its name loads again.
++template<class Session>
++std::string change(const std::string& line, const std::string& root, uint64_t& last, Session& session) {
++    if (root.empty() || !session.supports_lora()) return "LORA ERR runtime LoRA is disabled";
++    std::istringstream input(line);
++    std::string cmd, op, id, name, extra, path, err;
++    uint64_t gen = 0;
++    if (!(input >> cmd >> op >> id) || cmd != "LORA" || !generation(id, gen) ||
++        (op != "LOAD" && op != "UNLOAD") || (op == "LOAD" && !(input >> name)) || (input >> extra))
++        return "LORA ERR expected LOAD <generation> <name> or UNLOAD <generation>";
++    if (op == "LOAD") {
++        if (gen <= last) return "LORA ERR expected a new generation";
++        if (!directory(root, name, path)) return "LORA ERR invalid local adapter directory";
++        if (!session.load_lora(gen, path, err)) return "LORA ERR " + reason(err);
++        last = gen;
++    } else {
++        // Detach before releasing any host weights, including after a failed bind.
++        if (!session.set_lora(0, err) || !session.unload_lora(gen, err)) return "LORA ERR " + reason(err);
++    }
++    return "LORA OK " + std::to_string(gen);
++}
++
++}  // namespace basalt::program::serve::runtime_lora
+diff --git a/src/program/serve/request_parse.cpp b/src/program/serve/request_parse.cpp
+index 5e03014..bcb31b3 100644
+--- a/src/program/serve/request_parse.cpp
++++ b/src/program/serve/request_parse.cpp
+@@ -3,6 +3,7 @@
+ #include "basalt/core/progress.hpp"
+ #include "../cli/tokens.hpp"
+ #include "logprobs.hpp"
++#include "lora.hpp"
+ 
+ #include <algorithm>
+ 
+@@ -63,6 +64,8 @@ Flow Request::parse() {
+     req_score_top = 20;
+     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
+     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
++    uint64_t req_lora = 0;
++    bool bad_lora = false;
+     auto req_script_filter = runtime_.o.script_filter;
+     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
+                              // embedding file path is the first token without an =
+@@ -78,6 +81,10 @@ Flow Request::parse() {
+             const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
+             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
++            else if (key == "lora") {
++                if (req_lora || !runtime_lora::generation(std::string_view(tok).substr(eq + 1), req_lora))
++                    bad_lora = true;
++            }
+             else if (key == "script_filter") {
+                 const std::string val = tok.substr(eq + 1);
+                 if (val == "off") req_script_filter = basalt::program::CommonOptions::ScriptFilter::off;
+@@ -291,6 +298,19 @@ Flow Request::parse() {
+     runtime_.req_imgs.clear();
+     if (geni && !runtime_.o.vision) { std::printf("ERR this engine was started without --vision or --vision-external\n"); return Flow::next; }
+ 
++    // Bind before the first prompt operation. Every run, including a stock run after a failed bind,
++    // explicitly selects its generation. Never ignore an adapter key on an unsupported engine.
++    if (bad_lora || (req_lora && (geni || runtime_.o.lora_root.empty()))) {
++        std::printf("ERR lora: expected a loaded generation on a text request with --lora-root\n");
++        return Flow::next;
++    }
++    if (!runtime_.o.lora_root.empty()) {
++        std::string error;
++        if (!runtime_.slot_session(0).set_lora(req_lora, error)) {
++            std::printf("ERR lora: %s\n", runtime_lora::reason(error).c_str());
++            return Flow::next;
++        }
++    }
+     return Flow::proceed;
+ }
+ 
+diff --git a/src/program/serve/session_engine.cpp b/src/program/serve/session_engine.cpp
+index 3bc0ad8..774e3d4 100644
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -9,6 +9,14 @@ int SessionRuntime::init_before_input() {
+         basalt::log::error("basalt serve", "the model has %zu sessions for %d slots", sessions_.size(), std::max(o.batch, 1));
+         return 1;
+     }
++    if (!o.lora_root.empty()) {
++        if (!session().supports_lora() || sessions_.size() != 1 || o.prompt_cache ||
++            o.conversation_cache_mib || o.conversation_cache_disk_mib) {
++            basalt::log::error("basalt serve", "this start cannot isolate runtime LoRA");
++            return 2;
++        }
++        basalt::log::info("basalt serve", "runtime LoRA: one request at a time; prompt and conversation reuse off");
++    }
+     // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
+     // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
+     const double off_card = session().off_card_expert_share();
+@@ -122,7 +130,9 @@ void SessionRuntime::print_info() {
+     // continuous: the slots are state slots over a KV pool; every request runs in a slot, a lone one too (its window is
+     // the solo window), so no request moves between the solo session and a slot
+     const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty();
+-    const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
++    // A one-slot model may have a KV pool even with one running request. Only advertise the solo
++    // protocol in LoRA mode so the service FIFO covers every command and every pass of a reply.
++    const std::string slots = !o.lora_root.empty() ? " lora=1" : o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
+                                                 std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
+                                                 (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
+                                           : std::string();
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index fb64c04..d2c2731 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -99,6 +99,7 @@ public:
+     virtual ~Runtime();
+     int execute();
+     Flow dispatch();
++    uint64_t last_lora_generation = 0;   // monotonic id high-water mark, only on the command thread
+     int run_requests();
+     int shutdown();
+     int init_protocol();
+diff --git a/tests/models/qwen4exp/check_lora_http.py b/tests/models/qwen4exp/check_lora_http.py
+new file mode 100644
+index 0000000..2aee462
+--- /dev/null
++++ b/tests/models/qwen4exp/check_lora_http.py
+@@ -0,0 +1,243 @@
++"""Probe a dedicated, local Basalt server. See docs/models/qwen4-lora-qa.md."""
++import argparse
++import hashlib
++import http.client
++import json
++import math
++import shutil
++import tempfile
++import time
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import ExitStack, contextmanager
++from pathlib import Path
++
++from lora_reference import write_fixture
++
++
++CHAT = "chat/completions"
++PROMPT = ("Continue the numbered sequence below.\n"
++          + "".join(f"Item {i:04d}\n" for i in range(1, 257))
++          + "Write every item from 0257 through 1000, one per line. No introduction.")
++
++
++def check(condition, message):
++    if not condition:
++        raise AssertionError(message)
++
++
++def digest(value):
++    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
++
++
++def pack_hash(path):
++    with path.open("rb") as f:
++        return hashlib.file_digest(f, "sha256").hexdigest()
++
++
++class Client:
++    def __init__(self, args):
++        self.port = args.port
++        self.generations = {}
++        self.draft = args.draft
++        self.headers = {"Content-Type": "application/json"}
++        if args.key_file:
++            self.headers["Authorization"] = "Bearer " + args.key_file.read_text(encoding="utf-8").strip()
++        models = self.api("models")["data"]
++        check(len(models) == 1, "use a dedicated single-model test server")
++        prompt = args.prompt.read_text(encoding="utf-8") if args.prompt else PROMPT
++        self.body = {"model": models[0]["id"], "messages": [{"role": "user", "content": prompt}],
++                     "max_tokens": args.tokens, "temperature": 0, "enable_thinking": False,
++                     "session_id": "lora-isolation-test"}
++        if not args.sample:
++            self.body.update(logprobs=True, top_logprobs=3)
++
++    @contextmanager
++    def request(self, route, body, status=200):
++        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=600)
++        try:
++            data = json.dumps(body) if body is not None else None
++            c.request("POST" if data else "GET", "/v1/" + route, data, self.headers)
++            r = c.getresponse()
++            if r.status != status:
++                raise AssertionError(f"{route} expected {status}, got {r.status}: {r.read(512)!r}")
++            if route in (CHAT, "completions") and status == 200:
++                expected = self.generations[body["lora"]] if body.get("lora") else None
++                check(r.getheader("X-LoRA-Generation") == expected, "wrong generation header")
++            yield r
++        finally:
++            c.close()
++
++    def api(self, route, body=None, status=200):
++        with self.request(route, body, status) as response:
++            return json.load(response)
++
++    def registry(self):
++        return {r["lora_name"]: r["generation"] for r in self.api("lora_adapters")["data"]}
++
++    def control(self, action, name, status=200):
++        out = self.api(action + "_lora_adapter", {"lora_name": name}, status)
++        if status == 200:
++            check(out["lora_name"] == name, f"wrong adapter in {action}")
++            if action == "load":
++                self.generations[name] = str(out["generation"])
++            else:
++                check(self.generations.pop(name) == str(out["generation"]), "wrong generation unloaded")
++            return out["generation"]
++
++    def stream(self, body, on_first):
++        entries = []
++        last = None
++        with self.request(CHAT, dict(body, stream=True)) as response:
++            for line in response:
++                if not line.startswith(b"data:"):
++                    continue
++                payload = line[5:].strip()
++                if payload == b"[DONE]":
++                    break
++                last = json.loads(payload)
++                check("error" not in last, last.get("error"))
++                choice = last["choices"][0]
++                entries.extend(choice.get("logprobs", {}).get("content", []))
++                if entries and on_first:
++                    on_first()
++                    on_first = None
++            else:
++                raise AssertionError("stream closed before [DONE]")
++        check(last and on_first is None and last["choices"][0]["finish_reason"], "incomplete stream")
++        return last, entries
++
++    def run(self, on_first=None, **selection):
++        body = {**self.body, **selection}
++        if on_first:
++            out, entries = self.stream(body, on_first)
++        else:
++            out = self.api(CHAT, body)
++            entries = out["choices"][0]["logprobs"]["content"]
++        timings = out["timings"]
++        check(out["usage"]["prompt_tokens_details"]["cached_tokens"] == timings["cache_n"] == 0,
++              "unexpected cross-request prompt reuse")
++        check(timings["prompt_n"] > 0 and timings["predicted_n"] >= 8 and len(entries) >= 8,
++              "insufficient prompt/decode coverage")
++        if self.draft == "on":
++            check(timings.get("draft_n", 0) > 0, "no draft proposals observed")
++        if self.draft == "off":
++            check(timings.get("draft_n") == 0, "missing or nonzero draft count")
++        check(all(math.isfinite(e["logprob"]) and e["top_logprobs"] for e in entries), "bad logprobs")
++        return {"tokens": digest([e["bytes"] for e in entries]), "first": digest(entries[0]),
++                "later": digest(entries[1:]), "timings": timings}
++
++
++def same(out, ref, stage):
++    for field in ("tokens", "first", "later"):
++        check(out[field] == ref[field], f"{stage}: {field} changed")
++
++
++def exercise(c, root, sample=False):
++    check(not c.registry(), "test server already has adapters")
++    with ExitStack() as stack:
++        def fixture(seed, **kw):
++            path = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root, prefix="qa_")))
++            write_fixture(path, seed, **kw)
++            return path
++
++        def load(path):
++            generation = c.control("load", path.name)
++            stack.callback(c.control, "unload", path.name)
++            return generation
++
++        a = fixture(13)
++        if sample:
++            start = time.perf_counter()
++            load(a)
++            load_ms = 1000 * (time.perf_counter() - start)
++            return {"load_ms": load_ms, "timings": c.api(CHAT, dict(c.body, lora=a.name))["timings"]}
++
++        b = fixture(37)
++        bad = fixture(13, layers=[0])
++        base = c.run()
++        c.control("load", bad.name, 400)
++        check(not c.registry(), "invalid target registered")
++        # A is explicitly unloaded and its name re-bound before exit.
++        gen = c.control("load", a.name)
++        try:
++            other = load(b)
++            check(gen != other and c.registry() == {a.name: gen, b.name: other}, "registration mismatch")
++            c.control("load", a.name, 400)
++            same(c.run(lora=None), base, "explicit null")
++            raw = c.api("completions", {"model": c.body["model"], "lora": a.name,
++                                       "prompt": "One, two,", "temperature": 0, "max_tokens": 8})
++            check(raw["usage"]["completion_tokens"] > 0, "empty raw completion")
++            left = c.run(lora=a.name)
++            right = c.run(lora=b.name)
++            for field in ("first", "later"):
++                check(len({ref[field] for ref in (base, left, right)}) == 3, f"indistinct {field} distributions")
++            same(c.run(lora=b.name), right, "same adapter twice")
++
++            # Competing HTTP requests are allowed to queue, not to change a live binding.
++            with ThreadPoolExecutor(max_workers=2) as pool:
++                queued = []
++
++                def during_stream():
++                    c.control("unload", a.name, 409)
++                    queued.extend([pool.submit(c.run), pool.submit(c.run, lora=b.name)])
++
++                same(c.run(on_first=during_stream, lora=a.name), left, "pinned stream")
++                same(queued[0].result(), base, "concurrent stock")
++                same(queued[1].result(), right, "concurrent B")
++        finally:
++            c.control("unload", a.name)
++        c.api(CHAT, dict(c.body, lora=a.name), 400)
++        shutil.copyfile(b / "adapter_model.safetensors", a / "adapter_model.safetensors")
++        check(load(a) != gen, "stale generation on alias reuse")
++        same(c.run(lora=a.name), right, "alias A reloaded with B weights")
++        same(c.run(), base, "adapter omitted after generation change")
++    check(not c.registry(), "adapter left registered")
++    same(c.run(), base, "stock after unload")
++    return {"base": base, "a": left, "b": right}
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--root", type=Path, help="same trusted directory as --lora-root")
++    parser.add_argument("--pack", type=Path, help="exact served .basalt file, hashed before and after the checks")
++    parser.add_argument("--port", type=int, default=8080)
++    parser.add_argument("--key-file", type=Path)
++    parser.add_argument("--draft", choices=("on", "off"), help="require or reject observed draft proposals")
++    parser.add_argument("--against", type=Path, help="compare greedy token hashes against earlier JSON")
++    mode = parser.add_mutually_exclusive_group()
++    mode.add_argument("--stock-only", action="store_true", help="one reference request, no adapter API")
++    mode.add_argument("--sample", choices=("base", "a"), help="one request, no logprobs or pack hashing")
++    parser.add_argument("--tokens", type=int, default=96)
++    parser.add_argument("--prompt", type=Path, help="UTF-8 prompt instead of the deterministic sequence")
++    args = parser.parse_args()
++    if not args.stock_only and args.sample != "base" and not (args.root and args.root.is_dir()):
++        parser.error("--root must be an existing dedicated test directory")
++    if args.sample and (args.draft or args.against):
++        parser.error("--sample omits parity checks; do not combine it with --draft or --against")
++    if args.tokens < 8:
++        parser.error("--tokens must be at least 8")
++    if not args.sample and not args.pack:
++        parser.error("--pack is required for parity checks")
++    c = Client(args)
++    if args.sample:
++        out = {"timings": c.api(CHAT, c.body)["timings"]} if args.sample == "base" else exercise(c, args.root, True)
++        check(out["timings"]["cache_n"] == 0, "not a cold prompt")
++        print(json.dumps(out))
++        return
++    before = pack_hash(args.pack)
++    try:
++        cases = {"base": c.run()} if args.stock_only else exercise(c, args.root)
++    finally:
++        check(pack_hash(args.pack) == before, "pack SHA-256 changed")
++    request_hash = digest({k: v for k, v in c.body.items() if k != "model"})
++    if args.against:
++        ref = json.loads(args.against.read_bytes())
++        check(ref["request_sha256"] == request_hash and "base" in ref["cases"], "not the same reference input")
++        check(ref["pack_sha256"] == before, "not the same pack")
++        for label, old in ref["cases"].items():
++            check(cases[label]["tokens"] == old["tokens"], f"{label} greedy tokens differ from reference")
++    print(json.dumps({"pack_sha256": before, "request_sha256": request_hash, "cases": cases}, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/models/qwen4exp/kernels/qsa_lora_parity.cpp b/tests/models/qwen4exp/kernels/qsa_lora_parity.cpp
+new file mode 100644
+index 0000000..2debb3d
+--- /dev/null
++++ b/tests/models/qwen4exp/kernels/qsa_lora_parity.cpp
+@@ -0,0 +1,208 @@
++// QSA LoRA parity on synthetic rows. Run with --bench to time the two kernels in a replayed graph.
++#include "basalt/kernels/bf16_bits.hpp"
++#include "basalt/kernels/f16_bits.hpp"
++#include "basalt/models/qwen4exp/decode/layout.hpp"
++#include "basalt/models/qwen4exp/kernels/lora.hpp"
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <type_traits>
++#include <vector>
++
++namespace {
++using namespace basalt::models::qwen4exp::lora;
++namespace bits = basalt::kernels;
++
++void require(bool ok, const std::string& msg) {
++    if (!ok) {
++        std::fprintf(stderr, "qsa_lora_parity: %s\n", msg.c_str());
++        std::exit(1);
++    }
++}
++void ck(cudaError_t status) {
++    if (status != cudaSuccess) require(false, cudaGetErrorString(status));
++}
++
++template <class X> float input(X x) {
++    if constexpr (std::is_same_v<X, float>) return x;
++    else return bits::f32_from_f16(x);
++}
++template <class Y> float output(Y y) {
++    if constexpr (std::is_same_v<Y, float>) return y;
++    else return bits::f32_from_bf16(y);
++}
++
++template <class X, class Y>
++void run(Device& d, int layer, Target target, int in, int out, int rows, int rank, bool bench) {
++    std::string err;
++    std::mt19937 rng(421 + rank + layer);
++    std::uniform_real_distribution<float> random(-0.75f, 0.75f);
++    std::vector<X> x(rows * in);
++    std::vector<Y> base(rows * out), got(base.size()), solo(out);
++    for (auto& f : x) {
++        if constexpr (std::is_same_v<X, float>) f = random(rng);
++        else f = bits::f16_from_f32(random(rng));
++    }
++    for (auto& f : base) {
++        if constexpr (std::is_same_v<Y, float>) f = random(rng);
++        else f = bits::bf16_from_f32(random(rng));
++    }
++    if constexpr (std::is_same_v<Y, float>) base[0] = -0.0f;
++    else base[0] = 0x8000;
++    const size_t ybytes = base.size() * sizeof(Y);
++    X* dx = nullptr;
++    Y* dy = nullptr;
++    ck(cudaMalloc(&dx, x.size() * sizeof(X)));
++    ck(cudaMalloc(&dy, ybytes));
++    cudaStream_t cs{};
++    ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
++    ck(cudaMemcpyAsync(dx, x.data(), x.size() * sizeof(X), cudaMemcpyHostToDevice, cs));
++    require(d.bind(nullptr, err), err);
++
++    // Capture on the base, before the first adapter exists. A, B and base must use this very same executable.
++    cudaGraph_t graph{};
++    cudaGraphExec_t exec{};
++    ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
++    require(d.add(layer, target, dx, dy, rows, cs, err), err);
++    ck(cudaStreamEndCapture(cs, &graph));
++    ck(cudaGraphInstantiateWithFlags(&exec, graph, 0));
++    ck(cudaGraphDestroy(graph));
++    auto replay = [&] {
++        ck(cudaMemcpyAsync(dy, base.data(), ybytes, cudaMemcpyHostToDevice, cs));
++        ck(cudaGraphLaunch(exec, cs));
++        ck(cudaMemcpyAsync(got.data(), dy, ybytes, cudaMemcpyDeviceToHost, cs));
++        ck(cudaStreamSynchronize(cs));
++    };
++    replay();
++    require(!std::memcmp(base.data(), got.data(), ybytes), "stock capture changed output");
++
++    for (int pass = 0; pass < 2; ++pass) {
++        Adapter adapter;
++        // A preceding factor pair exercises offsets in the shared weight arena.
++        auto& pad = adapter.projections.emplace_back();
++        pad.layer = layer == 15 ? 11 : 15;
++        pad.target = Target::K;
++        pad.rank = 1 + pass;
++        pad.in = 2048;
++        pad.out = 512;
++        pad.scale = 1.0f;
++        pad.a.assign(pad.rank * pad.in, 0.125f);
++        pad.b.assign(pad.rank * pad.out, 0.25f);
++        auto& p = adapter.projections.emplace_back();
++        p.layer = layer;
++        p.target = target;
++        p.rank = pass ? (rank == 1 ? 7 : 1) : rank;
++        p.in = in;
++        p.out = out;
++        p.scale = pass ? 0.375f : 1.25f;
++        p.a.resize(in * p.rank);
++        p.b.resize(out * p.rank);
++        for (auto& f : p.a) f = random(rng) * 0.04f;
++        for (auto& f : p.b) f = random(rng) * 0.04f;
++        require(d.bind(&adapter, err), err);
++        replay();
++        require(std::memcmp(base.data(), got.data(), ybytes) != 0, "active projection left output unchanged");
++
++        double max_abs = 0, max_rel = 0;
++        std::vector<double> z(p.rank);
++        for (int row = 0; row < rows; ++row) {
++            for (int r = 0; r < p.rank; ++r) {
++                z[r] = 0;
++                for (int i = 0; i < in; ++i) z[r] += (double) input(x[row * in + i]) * p.a[r * in + i];
++            }
++            for (int j = 0; j < out; ++j) {
++                double sum = 0;
++                for (int r = 0; r < p.rank; ++r) sum += z[r] * p.b[j * p.rank + r];
++                const int k = row * out + j;
++                const double ref = output(base[k]) + p.scale * sum;
++                const double diff = std::abs(output(got[k]) - ref);
++                const double rel = diff / std::max(std::abs(ref), 1e-12);
++                max_abs = std::max(max_abs, diff);
++                max_rel = std::max(max_rel, rel);
++                const double rt = std::is_same_v<Y, float> ? 1e-5 : 0.004;
++                require(diff <= 2e-6 + rt * std::abs(ref), "non-finite output or mismatch with FP64");
++            }
++        }
++        // The last row, recomputed alone and eagerly, must match bit for bit.
++        const int offset = (rows - 1) * out;
++        ck(cudaMemcpyAsync(dy, base.data() + offset, out * sizeof(Y), cudaMemcpyHostToDevice, cs));
++        require(d.add(layer, target, dx + (rows - 1) * in, dy, 1, cs, err), err);
++        ck(cudaMemcpyAsync(solo.data(), dy, out * sizeof(Y), cudaMemcpyDeviceToHost, cs));
++        ck(cudaStreamSynchronize(cs));
++        require(!std::memcmp(solo.data(), got.data() + offset, out * sizeof(Y)), "row depends on window or position");
++        std::printf("layer=%d %c %d->%d T=%d rank=%d max_abs=%.6g max_rel=%.6g",
++                    layer, "QKVO"[(int) target], (int) sizeof(X) * 8, (int) sizeof(Y) * 8, rows, p.rank, max_abs, max_rel);
++        if (bench) {
++            cudaEvent_t a{}, b{};
++            ck(cudaEventCreate(&a));
++            ck(cudaEventCreate(&b));
++            constexpr int reps = 50;
++            ck(cudaEventRecord(a, cs));
++            for (int k = 0; k < reps; ++k) ck(cudaGraphLaunch(exec, cs));
++            ck(cudaEventRecord(b, cs));
++            ck(cudaEventSynchronize(b));
++            float ms = 0;
++            ck(cudaEventElapsedTime(&ms, a, b));
++            const double us = ms * 1000.0 / reps;
++            std::printf(" %.3f us, %.5f TFLOP/s", us, 2. * rows * (in + out) * p.rank / us / 1e6);
++            ck(cudaEventDestroy(a));
++            ck(cudaEventDestroy(b));
++        }
++        std::printf("\n");
++        auto invalid = adapter;
++        invalid.projections.front().rank = 129;
++        require(!d.bind(&invalid, err), "accepted malformed rank");
++        invalid = adapter;
++        invalid.projections.front() = p;
++        require(!d.bind(&invalid, err), "accepted duplicate target");
++        p.layer = layer == 3 ? 7 : 3;
++        require(d.bind(&adapter, err), err);
++        replay();
++        require(!std::memcmp(base.data(), got.data(), ybytes), "delta leaked to another layer");
++    }
++    require(d.bind(nullptr, err), err);
++    replay();
++    require(!std::memcmp(base.data(), got.data(), ybytes), "unbind did not restore base");
++    ck(cudaGraphExecDestroy(exec));
++    ck(cudaStreamDestroy(cs));
++    ck(cudaFree(dx));
++    ck(cudaFree(dy));
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++    const bool bench = argc > 1 && !std::strcmp(argv[1], "--bench");
++    int n = 0;
++    const auto status = cudaGetDeviceCount(&n);
++    if (status == cudaErrorInsufficientDriver || status == cudaErrorNoDevice || (status == cudaSuccess && n == 0)) {
++        std::printf("SKIP: CUDA GPU/driver unavailable\n");
++        return 77;
++    }
++    ck(status);
++    basalt::core::ModelGeometry g;
++    g.n_layers = 40;
++    g.n_embd = 2048;
++    g.n_head = 16;
++    g.hc_lr = 256;
++    g.n_expert = 256;
++    Device d;
++    std::string err;
++    require(d.init(g, err, 8 << 20), err);
++    require(g.lora == &d, "missing engine binding");
++    run<float, float>(d, 3, Target::Q, 2048, 8192, 5, 13, bench);
++    run<float, float>(d, 7, Target::K, 2048, 512, 8, 1, bench);
++    run<float, float>(d, 11, Target::V, 2048, 512, 2, 32, bench);
++    run<float, float>(d, 39, Target::O, 4096, 2048, 1, 128, bench);
++    run<uint16_t, float>(d, 19, Target::Q, 2048, 8192, 7, 64, bench);
++    run<uint16_t, float>(d, 23, Target::K, 2048, 512, 257, 13, bench);
++    run<uint16_t, float>(d, 27, Target::V, 2048, 512, 9, 8, bench);
++    run<uint16_t, uint16_t>(d, 31, Target::Q, 2048, 8192, 8, 128, bench);
++    run<uint16_t, uint16_t>(d, 35, Target::K, 2048, 512, 17, 7, bench);
++    run<uint16_t, uint16_t>(d, 39, Target::V, 2048, 512, 11, 33, bench);
++    run<uint16_t, uint16_t>(d, 3, Target::O, 4096, 2048, 33, 16, bench);
++    return 0;
++}
+diff --git a/tests/models/qwen4exp/lora_peft_test.cpp b/tests/models/qwen4exp/lora_peft_test.cpp
+new file mode 100644
+index 0000000..3d2a5e5
+--- /dev/null
++++ b/tests/models/qwen4exp/lora_peft_test.cpp
+@@ -0,0 +1,221 @@
++// CPU-only PEFT import checks. A directory argument validates an external adapter instead of building fixtures.
++#include "basalt/models/qwen4exp/lora/peft.hpp"
++
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <stdexcept>
++#include <string>
++
++using namespace basalt::models::qwen4exp::lora;
++namespace fs = std::filesystem;
++
++namespace {
++
++void check(bool ok, const std::string& what) {
++    if (!ok) throw std::runtime_error(what);
++}
++
++struct TempDir {
++    fs::path path = fs::temp_directory_path() / ("basalt peft " +
++                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
++    TempDir() { check(fs::create_directory(path), "cannot create fixture directory"); }
++    ~TempDir() {
++        std::error_code ec;
++        fs::remove_all(path, ec);
++    }
++    std::string name() const {
++        const auto text = path.u8string();
++        return std::string(reinterpret_cast<const char*>(text.data()), text.size());
++    }
++};
++
++std::string change(std::string s, const std::string& from, const std::string& to) {
++    const auto at = s.find(from);
++    check(at != std::string::npos, "bad fixture substitution: " + from);
++    s.replace(at, from.size(), to);
++    return s;
++}
++
++const std::string config = R"({"peft_type":"LORA","r":2,"lora_alpha":5,"bias":"none","rank_pattern":{},)"
++                           R"("base_model_name_or_path":"Qwen/Qwen4-35B-A3B","target_modules":["k_proj"]})";
++const std::string prefix = "base_model.model.model.language_model.layers.3.self_attn.k_proj.";
++const std::string a_desc = R"({"dtype":"F16","shape":[2,2048],"data_offsets":[0,8192]})";
++const std::string b_desc = R"({"dtype":"BF16","shape":[512,2],"data_offsets":[8192,10240]})";
++const std::string a_entry = "\"" + prefix + "lora_A.weight\":" + a_desc;
++const std::string b_entry = "\"" + prefix + "lora_B.weight\":" + b_desc;
++const std::string header = R"({"__metadata__":{"format":"pt"},)" + b_entry + "," + a_entry + "}";
++
++struct Fixture {
++    std::string json = config;
++    std::string manifest = header;
++    std::string data = std::string(10240, '\0');
++
++    Fixture() {
++        put(0, 0x3800);        // FP16 0.5
++        put(4096, 0xbc00);     // FP16 -1, first element of A row 1
++        put(8190, 1);          // FP16 subnormal
++        put(8192, 0x4040);     // BF16 3
++        put(8194, 0xc000);     // BF16 -2
++        put(10238, 0x3f00);    // BF16 0.5
++    }
++    void put(size_t offset, uint16_t value) {
++        data.replace(offset, 2, reinterpret_cast<const char*>(&value), 2);
++    }
++    void save(const TempDir& dir, uint64_t n = 0) const {
++        std::ofstream cfg(dir.path / "adapter_config.json", std::ios::binary);
++        check(bool(cfg << json), "cannot write fixture config");
++        auto text = manifest;
++        while (text.size() % 8) text += ' ';
++        if (!n) n = text.size();
++        std::ofstream dst(dir.path / "adapter_model.safetensors", std::ios::binary);
++        dst.write(reinterpret_cast<const char*>(&n), sizeof n);
++        check(bool(dst << text << data), "cannot write fixture weights");
++    }
++};
++
++void test() {
++    TempDir dir;
++    Adapter out;
++    std::string err;
++    check(!load_peft(dir.name(), out, err) && !err.empty(), "missing files accepted");
++    Fixture().save(dir);
++    if (!load_peft(dir.name(), out, err)) throw std::runtime_error(err);
++    check(err.empty() && out.projections.size() == 1, "failed to clear error or collect pair");
++    const auto& p = out.projections.front();
++    check(p.layer == 3 && p.target == Target::K && p.rank == 2 && p.scale == 2.5f && p.in == 2048 &&
++          p.out == 512 && p.a.size() == 4096 && p.b.size() == 1024, "projection metadata");
++    check(p.a.front() == 0.5f && p.a[2048] == -1 && p.a.back() == 0x1p-24f, "FP16 row order");
++    check(p.b.front() == 3 && p.b[1] == -2 && p.b.back() == 0.5f, "BF16 row order");
++
++    int rejected = 0;
++    const auto* original = p.a.data();
++    auto reject = [&](const Fixture& f, const std::string& reason, uint64_t n = 0) {
++        f.save(dir, n);
++        check(!load_peft(dir.name(), out, err) && !err.empty(), "accepted invalid adapter: " + reason);
++        check(out.projections.size() == 1 && out.projections.front().a.data() == original &&
++              out.projections.front().a.front() == 0.5f, "failed load replaced active adapter");
++        ++rejected;
++    };
++    auto bad_config = [&](const std::string& from, const std::string& to) {
++        Fixture f;
++        f.json = change(config, from, to);
++        reject(f, to);
++    };
++    bad_config("LORA", "ADALORA");
++    bad_config("Qwen4-35B-A3B", "Qwen3.5-35B-A3B");
++    bad_config("none", "all");
++    bad_config("k_proj", "v_proj");
++    bad_config("k_proj", "down_proj");
++    bad_config(R"("r":2)", R"("r":2,"\u0072":2)");
++    bad_config("{}", R"({"k_proj":2})");
++    for (const char* r : {"0", "-1", "129", "1.5", "2e0", "9999999999999999999999999"})
++        bad_config(R"("r":2)", std::string("\"r\":") + r);
++    for (const char* alpha : {"-1", "0", "1e90", "1e-500", "NaN", "\"4\""})
++        bad_config(R"("lora_alpha":5)", std::string("\"lora_alpha\":") + alpha);
++    for (const char* bad : {R"("use_dora":true)", R"("use_rslora":true)", R"("use_mora":true)", R"("lora_bias":true)",
++                            R"("modules_to_save":["lm_head"])", R"("alpha_pattern":{"k_proj":7})",
++                            R"("fan_in_fan_out":true)", R"("init_lora_weights":"pissa")",
++                            R"("layers_to_transform":[3,7])", R"("alora_invocation_tokens":[1])"})
++        bad_config("{", std::string("{") + bad + ",");
++
++    auto bad_header = [&](const std::string& from, const std::string& to) {
++        Fixture f;
++        f.manifest = change(header, from, to);
++        reject(f, to);
++    };
++    bad_header("layers.3.", "layers.39.");
++    bad_header("layers.3.", "layers.2.");
++    bad_header("layers.3.", "layers.43.");
++    bad_header("layers.3.", "layers.03.");
++    bad_header("self_attn.", "linear_attn.");
++    bad_header("self_attn.", "self_attn.indexer.");
++    bad_header("lora_B.weight", "lora_A.weight");
++    bad_header("lora_B.weight", "lora_B.bias");
++    bad_header("BF16", "I16");
++    bad_header("512,2", "2,512");
++    bad_header("512,2", "512,2,1");
++    bad_header("8192,10240", "8190,10238");
++    bad_header("8192,10240", "8194,10242");
++    bad_header("8192,10240", "-1,2047");
++    bad_header("8192,10240", "8192,18446744073709551615");
++    bad_header("8192,10240", "8192,10239");
++    bad_header(R"("pt")", "42");
++    bad_header("pt", "p\nt");
++    bad_header("pt", "\xed\xa0\x80");
++    bad_header("pt", R"(\ud800)");
++    bad_header("pt", R"(\x00)");
++    bad_header(",", ",,");
++    bad_header("}", "}junk");
++    bad_header("," + a_entry, "");
++    bad_header(a_entry, a_entry + "," + a_entry);
++    reject(Fixture(), "overflow header", UINT64_MAX);
++    Fixture bad;
++    bad.put(0, 0xfc00);
++    reject(bad, "FP16 negative infinity");
++    bad = Fixture();
++    bad.put(10238, 0x7fc0);
++    reject(bad, "BF16 NaN");
++    bad = Fixture();
++    bad.data += 'x';
++    reject(bad, "trailing byte");
++    bad.data.resize(10239);
++    reject(bad, "truncated data");
++    bad.manifest = std::string(256 * 1024 + 1, ' ');
++    reject(bad, "oversize header");
++
++    Fixture full;
++    full.json = change(config, R"(["k_proj"])", R"(["o_proj","v_proj","k_proj","q_proj"],"layers_to_transform":[3,39])");
++    full.manifest = "{";
++    full.data.clear();
++    for (int layer : {39, 3}) {
++        for (char t : {'o', 'v', 'k', 'q'}) {
++            const int in = t == 'o' ? 4096 : 2048, width = t == 'q' ? 8192 : t == 'o' ? 2048 : 512;
++            for (char factor : {'B', 'A'}) {
++                const int rows = factor == 'A' ? 2 : width, cols = factor == 'A' ? in : 2;
++                const auto begin = full.data.size();
++                full.data.resize(begin + (size_t) rows * cols * 4);
++                const float val = (float) layer;
++                full.data.replace(begin, 4, reinterpret_cast<const char*>(&val), 4);
++                if (begin) full.manifest += ',';
++                full.manifest += "\"model.layers." + std::to_string(layer) + ".self_attn." + t + "_proj.lora_" + factor +
++                    ".weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(rows) + "," + std::to_string(cols) +
++                    "],\"data_offsets\":[" + std::to_string(begin) + "," + std::to_string(full.data.size()) + "]}";
++            }
++        }
++    }
++    full.manifest += '}';
++    full.save(dir);
++    if (!load_peft(dir.name(), out, err)) throw std::runtime_error(err);
++    check(out.projections.size() == 8, "missing projection");
++    for (int i = 0; i < 8; ++i) {
++        const auto& z = out.projections[i];
++        check(z.layer == (i < 4 ? 3 : 39) && z.target == Target(i % 4) && z.a.front() == (float) z.layer &&
++              z.b.front() == (float) z.layer, "F32 order/content mismatch");
++    }
++    std::printf("ok: FP16/BF16/F32, Q/K/V/O, %d invalid fixtures rejected atomically\n", rejected);
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    try {
++        if (argc == 1) test();
++        for (int i = 1; i < argc; ++i) {
++            Adapter adapter;
++            std::string err;
++            if (!load_peft(argv[i], adapter, err)) throw std::runtime_error(err);
++            size_t bytes = 0;
++            for (const auto& p : adapter.projections) bytes += sizeof(float) * (p.a.size() + p.b.size());
++            const auto& p = adapter.projections.front();
++            std::printf("ok: %zu projections, rank %d, scale %g, %zu bytes FP32\n",
++                        adapter.projections.size(), p.rank, p.scale, bytes);
++        }
++        return 0;
++    } catch (const std::exception& e) {
++        std::printf("FAIL: %s\n", e.what());
++        return 1;
++    }
++}
+diff --git a/tests/models/qwen4exp/lora_projection_probe.cpp b/tests/models/qwen4exp/lora_projection_probe.cpp
+new file mode 100644
+index 0000000..f41e5b2
+--- /dev/null
++++ b/tests/models/qwen4exp/lora_projection_probe.cpp
+@@ -0,0 +1,30 @@
++// Scalar host probe for lora_reference.py. Exercise the real loader, not a second safetensors parser.
++#include "basalt/models/qwen4exp/lora/peft.hpp"
++
++#include <cstdio>
++#include <fstream>
++#include <vector>
++
++using namespace basalt::models::qwen4exp::lora;
++
++int main(int argc, char** argv) {
++    if (argc != 3) return 2;
++    Adapter adapter;
++    std::string err;
++    if (!load_peft(argv[1], adapter, err)) {
++        std::printf("load_peft: %s\n", err.c_str());
++        return 1;
++    }
++    std::ofstream out(argv[2], std::ios::binary);
++    for (const auto& p : adapter.projections) {
++        std::vector<double> y(p.out, 0.125);
++        for (int r = 0; r < p.rank; ++r) {
++            double t = 0;
++            for (int j = 0; j < p.in; ++j) t += p.a[r * p.in + j] * double((j % 13) - 6) / 7.0;
++            for (int k = 0; k < p.out; ++k) y[k] += p.scale * t * p.b[k * p.rank + r];
++        }
++        out.write(reinterpret_cast<const char*>(y.data()), y.size() * sizeof(double));
++    }
++    out.close();
++    return out ? 0 : 2;
++}
+diff --git a/tests/models/qwen4exp/lora_reference.py b/tests/models/qwen4exp/lora_reference.py
+new file mode 100644
+index 0000000..adc04ff
+--- /dev/null
++++ b/tests/models/qwen4exp/lora_reference.py
+@@ -0,0 +1,79 @@
++"""Small PEFT fixtures and an independent projection oracle, not a model runner."""
++import argparse
++import json
++import subprocess
++import tempfile
++from pathlib import Path
++
++import numpy as np
++from safetensors.numpy import load_file, save_file
++
++
++QSA = range(3, 40, 4)
++# (input, output). q includes the gate rows.
++SHAPES = {"q_proj": (2048, 8192), "k_proj": (2048, 512), "v_proj": (2048, 512), "o_proj": (4096, 2048)}
++
++
++def key(layer, module, side):
++    return f"base_model.model.model.language_model.layers.{layer}.self_attn.{module}.lora_{side}.weight"
++
++
++def write_fixture(directory: Path, seed: int, layers=QSA):
++    """Write a new FP16 adapter directory. Layer 0 instead of QSA makes a negative fixture."""
++    directory.mkdir(exist_ok=True)
++    if any(directory.iterdir()):
++        raise FileExistsError(directory)
++    r = 8
++    config = {"base_model_name_or_path": "Qwen/Qwen4-35B-A3B", "peft_type": "LORA",
++              "r": r, "lora_alpha": 2 * r, "bias": "none", "target_modules": list(SHAPES)}
++    (directory / "adapter_config.json").write_text(json.dumps(config), encoding="utf-8")
++    rng = np.random.default_rng(seed)
++    tensors = {}
++    for layer in layers:
++        for module, (n_in, n_out) in SHAPES.items():
++            a = rng.normal(0, 1 / np.sqrt(n_in), (r, n_in))
++            b = rng.normal(0, 0.02 / np.sqrt(r), (n_out, r))
++            tensors[key(layer, module, "A")] = a.astype(np.float16)
++            tensors[key(layer, module, "B")] = b.astype(np.float16)
++    save_file(tensors, directory / "adapter_model.safetensors", metadata={"format": "pt"})
++
++
++def project(x, base_output, a, b, alpha):
++    """Double-precision PEFT reference for row batches; base_output is the existing projection."""
++    x, y, a, b = [np.asarray(t, dtype=np.float64) for t in (x, base_output, a, b)]
++    if not (x.ndim == y.ndim == a.ndim == b.ndim == 2 and a.shape[0] == b.shape[1] > 0
++            and x.shape == (len(y), a.shape[1]) and y.shape[1] == len(b)):
++        raise ValueError("incompatible LoRA projection")
++    return y + ((x @ a.T) @ b.T) * (alpha / a.shape[0])
++
++
++def check_loader(probe):
++    with tempfile.TemporaryDirectory() as tmp:
++        dst = Path(tmp) / "rows.bin"
++        for name, seed in (("a", 13), ("b", 37)):
++            folder = Path(tmp) / name
++            write_fixture(folder, seed)
++            subprocess.run([probe, folder, dst], check=True)
++            out = np.fromfile(dst, dtype="<f8")
++            weights = load_file(folder / "adapter_model.safetensors")
++            rows = []
++            for layer in QSA:
++                for module, (n_in, n_out) in SHAPES.items():
++                    a, b = [weights[key(layer, module, side)] for side in "AB"]
++                    x = ((np.arange(n_in) % 13) - 6)[None, :] / 7.0
++                    rows.append(project(x, np.full((1, n_out), 0.125), a, b, 16).ravel())
++            ref = np.concatenate(rows)
++            np.testing.assert_allclose(out, ref, rtol=1e-10, atol=1e-12)
++            diff = abs(out - ref)
++            print(f"{name}: {len(ref)} outputs, max_abs={diff.max():.4g}, "
++                  f"max_rel={(diff / np.maximum(abs(ref), 1e-12)).max():.4g}", flush=True)
++        bad = Path(tmp) / "invalid"
++        write_fixture(bad, 13, layers=[0])
++        if subprocess.run([probe, bad, dst]).returncode != 1:
++            raise AssertionError("expected loader rejection on a non-QSA layer")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("probe", type=Path, help="path to the compiled lora_projection_probe")
++    check_loader(parser.parse_args().probe.resolve())
+diff --git a/tests/models/qwen4exp/test_lora_reference.py b/tests/models/qwen4exp/test_lora_reference.py
+new file mode 100644
+index 0000000..e770d47
+--- /dev/null
++++ b/tests/models/qwen4exp/test_lora_reference.py
+@@ -0,0 +1,69 @@
++"""Portable QSA projection checks; no CUDA, model weights, torch or network required."""
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++import numpy as np
++from safetensors.numpy import load_file
++
++from lora_reference import QSA, SHAPES, key, project, write_fixture
++
++
++class QsaReference(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name)
++
++    def test_peft_shapes_and_projection(self):
++        folder = self.root / "a"
++        write_fixture(folder, 13)
++        config = json.loads((folder / "adapter_config.json").read_text(encoding="utf-8"))
++        weights = load_file(folder / "adapter_model.safetensors")
++        self.assertEqual(len(weights), 80)
++        for layer in QSA:
++            for module, (n_in, n_out) in SHAPES.items():
++                self.assertEqual(weights[key(layer, module, "A")].shape, (config["r"], n_in))
++                self.assertEqual(weights[key(layer, module, "B")].shape, (n_out, config["r"]))
++
++        rng = np.random.default_rng(42)
++        for module, (n_in, n_out) in SHAPES.items():
++            with self.subTest(module=module):
++                a, b = [weights[key(3, module, side)] for side in "AB"]
++                x = rng.normal(size=(17, n_in))
++                y = rng.normal(size=(17, n_out))
++                # Build a few real-width dense rows only, including both halves of q.
++                rows = [0, n_out // 2 - 1, n_out // 2, n_out - 1]
++                codes = rng.integers(-127, 128, (len(rows), n_in), dtype=np.int8)
++                w = codes * rng.uniform(0.0001, 0.001, size=(len(rows), 1))
++                y[:, rows] = x @ w.T
++                original = y.copy()
++                result = project(x, y, a, b, config["lora_alpha"])
++                ref = (w + 2.0 * b[rows].astype(np.float64) @ a.astype(np.float64)) @ x.T
++                np.testing.assert_allclose(result[:, rows], ref.T, rtol=1e-11, atol=1e-12)
++                for chunk in (slice(7, 8), slice(1, 9), slice(7, 16)):
++                    out = project(x[chunk], y[chunk], a, b, config["lora_alpha"])
++                    np.testing.assert_allclose(result[chunk], out, rtol=1e-11, atol=1e-12)
++                np.testing.assert_array_equal(y, original)
++
++    def test_switch_and_disable(self):
++        x = np.ones((1, 2048))
++        y = np.ones((1, 512))
++        outputs = []
++        for name, seed in (("a", 13), ("b", 37)):
++            folder = self.root / name
++            write_fixture(folder, seed, layers=[39])
++            weights = load_file(folder / "adapter_model.safetensors")
++            a, b = [weights[key(39, "k_proj", side)] for side in "AB"]
++            outputs.append(project(x, y, a, b, 16))
++            self.assertFalse(np.allclose(outputs[-1], y))
++            np.testing.assert_array_equal(project(x, y, a, b, 0), y)
++            with self.assertRaises(ValueError):
++                project(x, y, a, b[:, :-1], 16)
++        self.assertFalse(np.allclose(*outputs))
++        np.testing.assert_array_equal(y, np.ones_like(y))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/program/lora_protocol_test.cpp b/tests/program/lora_protocol_test.cpp
+new file mode 100644
+index 0000000..cb923df
+--- /dev/null
++++ b/tests/program/lora_protocol_test.cpp
+@@ -0,0 +1,85 @@
++// Host-only tests for the solo command grammar, path boundary and generation lifetime.
++#include "lora.hpp"
++
++#include <chrono>
++#include <cstdio>
++#include <fstream>
++
++namespace lora = basalt::program::serve::runtime_lora;
++namespace fs = std::filesystem;
++
++namespace {
++struct Session {
++    bool enabled = true, refuse = false;
++    uint64_t loaded = 0, selected = 0;
++    std::string loaded_path;
++
++    bool supports_lora() const { return enabled; }
++    bool load_lora(uint64_t id, const std::string& path, std::string& err) {
++        if (refuse) { err = "bad\nconfig\r"; return false; }
++        loaded_path = path;
++        loaded = id;
++        return true;
++    }
++    bool set_lora(uint64_t id, std::string&) { selected = id; return true; }
++    bool unload_lora(uint64_t id, std::string&) {
++        if (selected == id || loaded != id) return false;
++        loaded = 0;
++        return true;
++    }
++};
++
++struct Scratch {
++    fs::path path;
++    ~Scratch() { std::error_code ec; fs::remove_all(path, ec); }
++};
++
++#define CHECK(cond) do { if (!(cond)) { std::printf("FAIL line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
++}  // namespace
++
++int main() {
++    uint64_t id = 0;
++    for (const char* s : {"", "0", "00", "-1", "+1", "2x", "18446744073709551616"})
++        CHECK(!lora::generation(s, id));
++    CHECK(lora::generation("18446744073709551615", id) && id == UINT64_MAX);
++    const auto temp = fs::temp_directory_path() /
++        ("basalt lora " + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
++    CHECK(fs::create_directory(temp));
++    Scratch scratch{temp};
++    const auto dir = temp / "root" / "task.v1";
++    fs::create_directories(dir);
++    std::string root = lora::utf8(temp / "root"), rel = "relative";
++    CHECK(!lora::canonical_root(rel) && lora::canonical_root(root));
++    Session session;
++    uint64_t last = 0;
++    const auto cmd = [&](const char* s) { return lora::change(s, root, last, session); };
++    for (const char* s : {"LORA LOAD 1 task.v1", "LORA LOAD 1 ../task.v1", "LORA LOAD 1 a\\b", "LORA LOAD 1 /tmp",
++                          "LORA LOAD 0 task.v1", "LORA LOAD 1 task.v1 extra", "LORA UNLOAD 1 task", "LORA ENABLE 1"})
++        CHECK(cmd(s).starts_with("LORA ERR "));
++    CHECK(session.loaded == 0 && last == 0);
++    std::ofstream(dir / "adapter_config.json") << "{}";
++    std::ofstream(temp / "outside") << "data";
++    std::error_code ec;
++    fs::create_symlink(temp / "outside", dir / "adapter_model.safetensors", ec);
++    if (!ec) {
++        CHECK(cmd("LORA LOAD 1 task.v1").starts_with("LORA ERR "));
++        fs::remove(dir / "adapter_model.safetensors");
++    }
++    std::ofstream(dir / "adapter_model.safetensors") << "data";
++    session.enabled = false;
++    CHECK(cmd("LORA LOAD 1 task.v1").starts_with("LORA ERR "));
++    session.enabled = true;
++    session.refuse = true;
++    CHECK(cmd("LORA LOAD 1 task.v1") == "LORA ERR bad config ");
++    CHECK(last == 0);
++    session.refuse = false;
++    CHECK(cmd("LORA LOAD 1 task.v1") == "LORA OK 1");
++    CHECK(session.loaded_path == lora::utf8(fs::canonical(dir)) && last == 1);
++    session.selected = 1;
++    CHECK(cmd("LORA UNLOAD 1") == "LORA OK 1");
++    CHECK(!session.loaded && !session.selected);
++    CHECK(cmd("LORA LOAD 1 task.v1").starts_with("LORA ERR "));
++    CHECK(cmd("LORA LOAD 2 task.v1") == "LORA OK 2");
++    std::printf("lora_protocol_test: ok\n");
++    return 0;
++}
