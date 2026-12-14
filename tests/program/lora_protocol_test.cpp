@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <vector>
 
 namespace lora = basalt::program::serve::runtime_lora;
 namespace fs = std::filesystem;
@@ -21,12 +22,22 @@ struct Session {
         loaded = id;
         return true;
     }
-    bool set_lora(uint64_t id, std::string&) { selected = id; return true; }
+    bool set_lora(uint64_t id, std::string&) {
+        if (refuse || (id && id != loaded)) return false;
+        selected = id;
+        return true;
+    }
     bool unload_lora(uint64_t id, std::string&) {
         if (selected == id || loaded != id) return false;
         loaded = 0;
         return true;
     }
+};
+
+struct Cache {
+    std::vector<uint64_t> requests, retired;
+    void select_cache_generation(uint64_t gen) { requests.push_back(gen); }
+    void forget_cache_generation(uint64_t gen) { retired.push_back(gen); }
 };
 
 struct Scratch {
@@ -51,8 +62,13 @@ int main() {
     std::string root = lora::utf8(temp / "root"), rel = "relative";
     CHECK(!lora::canonical_root(rel) && lora::canonical_root(root));
     Session session;
+    Cache cache;
     uint64_t last = 0;
-    const auto cmd = [&](const char* s) { return lora::change(s, root, last, session); };
+    const auto cmd = [&](const char* s) { return lora::change(s, root, last, session, cache); };
+    const auto bind_request = [&](uint64_t gen) {
+        std::string error;
+        return lora::bind_request(session, cache, gen, error);
+    };
     for (const char* s : {"LORA LOAD 1 task.v1", "LORA LOAD 1 ../task.v1", "LORA LOAD 1 a\\b", "LORA LOAD 1 /tmp",
                           "LORA LOAD 0 task.v1", "LORA LOAD 1 task.v1 extra", "LORA UNLOAD 1 task", "LORA ENABLE 1"})
         CHECK(cmd(s).starts_with("LORA ERR "));
@@ -75,11 +91,27 @@ int main() {
     session.refuse = false;
     CHECK(cmd("LORA LOAD 1 task.v1") == "LORA OK 1");
     CHECK(session.loaded_path == lora::utf8(fs::canonical(dir)) && last == 1);
-    session.selected = 1;
+    CHECK(cache.requests.empty() && cache.retired.empty());
+    CHECK(bind_request(0) && bind_request(1) && bind_request(1));
+    CHECK(!bind_request(2) && session.selected == 1);   // failed selection leaves the old prefix alone
+    session.refuse = true;
+    CHECK(cmd("LORA UNLOAD 1").starts_with("LORA ERR "));   // failed detach
+    session.refuse = false;
+    CHECK(cmd("LORA UNLOAD 2").starts_with("LORA ERR "));   // failed retirement after detach
+    CHECK(cache.retired.empty() && (cache.requests == std::vector<uint64_t>{0, 1, 1}));
     CHECK(cmd("LORA UNLOAD 1") == "LORA OK 1");
     CHECK(!session.loaded && !session.selected);
+    CHECK(cache.retired == std::vector<uint64_t>{1});
     CHECK(cmd("LORA LOAD 1 task.v1").starts_with("LORA ERR "));
     CHECK(cmd("LORA LOAD 2 task.v1") == "LORA OK 2");
+    CHECK(!bind_request(1) && bind_request(2) && bind_request(0));
+    CHECK((cache.requests == std::vector<uint64_t>{0, 1, 1, 2, 0}));
+    CHECK(cmd("LORA UNLOAD 2") == "LORA OK 2");
+    CHECK(cmd("LORA LOAD 18446744073709551615 task.v1") == "LORA OK 18446744073709551615");
+    CHECK(bind_request(UINT64_MAX) && cache.requests.back() == UINT64_MAX);
+    CHECK(cmd("LORA UNLOAD 18446744073709551615") == "LORA OK 18446744073709551615");
+    CHECK((cache.retired == std::vector<uint64_t>{1, 2, UINT64_MAX}));
+    CHECK(cmd("LORA LOAD 1 task.v1").starts_with("LORA ERR "));   // never wrap into a retired id
     std::printf("lora_protocol_test: ok\n");
     return 0;
 }

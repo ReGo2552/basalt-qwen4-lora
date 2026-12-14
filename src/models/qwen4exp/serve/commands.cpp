@@ -39,6 +39,18 @@ bool Session::set_lora(uint64_t generation, std::string& err) {
     return e_.lora_bank->select(generation, err);
 }
 
+void Session::begin_lora_draft(int64_t resume) {
+    // Includes base requests and exact hits with no prefill. Discard both the slot
+    // and solo proposals (including drawn-token metadata), not the target's state.
+    reset();
+    e_.clear_solo_proposal();
+    e_.solo_skipped_ = false;
+    e_.solo_dpos_ = -1;
+    if (e_.df_on) e_.dflash2.begin_lora_request(b_, resume);
+    if (e_.mtp_on) e_.mtp.begin_lora_request();
+    if (e_.dm_on) e_.dmtp.begin_lora_request();
+}
+
 int64_t Engine::gpu_slots() const {
     int64_t n = xcache.slots();
     for (const auto& st : stages) n += st->cache.slots();

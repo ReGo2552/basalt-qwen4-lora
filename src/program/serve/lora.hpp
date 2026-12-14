@@ -64,9 +64,18 @@ inline std::string reason(std::string error) {
     return error.substr(0, 512);
 }
 
+/// A request pins the same process-local generation for both the model and the cache. Zero is
+/// the base model. A failed bind must not switch namespaces or relabel the previous prefix.
+template<class Session, class Cache>
+bool bind_request(Session& session, Cache& cache, uint64_t gen, std::string& error) {
+    if (!session.set_lora(gen, error)) return false;
+    cache.select_cache_generation(gen);
+    return true;
+}
+
 /// Process between requests only. A retired generation is never reused, even if its name loads again.
-template<class Session>
-std::string change(const std::string& line, const std::string& root, uint64_t& last, Session& session) {
+template<class Session, class Cache>
+std::string change(const std::string& line, const std::string& root, uint64_t& last, Session& session, Cache& cache) {
     if (root.empty() || !session.supports_lora()) return "LORA ERR runtime LoRA is disabled";
     std::istringstream input(line);
     std::string cmd, op, id, name, extra, path, err;
@@ -80,8 +89,10 @@ std::string change(const std::string& line, const std::string& root, uint64_t& l
         if (!session.load_lora(gen, path, err)) return "LORA ERR " + reason(err);
         last = gen;
     } else {
-        // Detach before releasing any host weights, including after a failed bind.
+        // Detach before releasing any host weights, including after a failed bind. This isn't
+        // a request for the base model: evict only the successfully retired generation.
         if (!session.set_lora(0, err) || !session.unload_lora(gen, err)) return "LORA ERR " + reason(err);
+        cache.forget_cache_generation(gen);
     }
     return "LORA OK " + std::to_string(gen);
 }

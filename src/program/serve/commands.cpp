@@ -255,7 +255,7 @@ Flow Runtime::dispatch() {
     if (line == "LORA" || line.rfind("LORA ", 0) == 0) {
         const BusyScope busy_scope("LoRA");
         const auto reply = asleep || batch_on() ? "LORA ERR engine is asleep or busy"
-            : runtime_lora::change(line, o.lora_root, last_lora_generation, slot_session(0));
+            : runtime_lora::change(line, o.lora_root, last_lora_generation, slot_session(0), *this);
         std::printf("%s\n", reply.c_str());
         std::fflush(stdout);
         return Flow::next;
@@ -312,6 +312,13 @@ Flow Runtime::dispatch() {
         stats.on = true;
         stats_tick(true);
         if (!batch_on()) stats_peer_slots();
+        return Flow::next;
+    }
+    // The slot matcher has no generation on its wire. Never expose a previous adapter's
+    // match or prefix length. The solo server uses only the bound GEN/GENT path.
+    if (!o.lora_root.empty() && line.rfind("PMATCH ", 0) == 0) {
+        std::printf("ERR PMATCH is unavailable with runtime LoRA\n");
+        std::fflush(stdout);
         return Flow::next;
     }
     if (line.rfind("PMATCH ", 0) == 0 || line.rfind("PFREE ", 0) == 0) {   // a prompt held by handle, between requests and windows

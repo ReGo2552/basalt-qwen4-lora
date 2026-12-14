@@ -147,6 +147,32 @@ class LoRA(unittest.TestCase):
         self.call(RAW, {"prompt": "hi", "lora": "A"}, 400)
         self.call(LOAD, {"lora_name": "B"}, 400)
 
+    def test_reload_uses_a_new_generation_on_both_prompt_paths(self):
+        # A name may be reused. Only the pinned generation, never that name or the last
+        # selection, can cross the engine pipe and select a cached prefix.
+        req = {"prompt": "same history", "max_tokens": 1}
+        pipe = self.engine.proc.stdin
+        with mock.patch.object(pipe, "write", wraps=pipe.write) as writes:
+            a = self.call(LOAD, {"lora_name": "A"})["generation"]
+            self.call(RAW, dict(req, lora="A"), generation=a)
+            self.call(RAW, dict(req, lora="A", stream=True), generation=a)
+            with mock.patch.object(self.engine, "lora_command", side_effect=ValueError("refused")):
+                self.call(UNLOAD, {"lora_name": "A"}, 400)
+            self.call(RAW, dict(req, lora="A"), generation=a)
+            self.call(UNLOAD, {"lora_name": "A"})
+            self.call(RAW, req)
+            b = self.call(LOAD, {"lora_name": "A"})["generation"]
+            self.assertGreater(b, a)
+            self.engine.info["text_prompt"] = 0
+            self.call(RAW, dict(req, lora="A"), generation=b)
+            self.call(RAW, req)
+        heads = [call.args[0].splitlines()[0].split() for call in writes.call_args_list
+                 if call.args[0].startswith(("GEN ", "GENT "))]
+        self.assertEqual([words[0] for words in heads], ["GENT"] * 4 + ["GEN"] * 2)
+        self.assertEqual([[w for w in words if w.startswith("lora=")] for words in heads],
+                         [[f"lora={a}"]] * 3 + [[], [f"lora={b}"], []])
+        self.assertFalse(self.svc.lora.users)
+
     def test_links_outside_root_are_not_followed(self):
         outside = self.root.parent / "outside"
         outside.write_bytes(b"not an adapter")

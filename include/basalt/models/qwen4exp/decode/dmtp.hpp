@@ -79,6 +79,7 @@ public:
     uint64_t bind_bytes(const NativeHead& head, int64_t n_vocab) const;
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
     void note_prompt(const int32_t* ids, int64_t n);
+    void begin_lora_request() { vocab_map_.clear_context(); }   // always a cold prompt: no ring floor
     bool on() const { return loaded_; }
     const DmtpConfig& config() const { return c_; }
     int drafts() const { return c_.block - 2; }   // T1 comes from the MTP, not this drafter

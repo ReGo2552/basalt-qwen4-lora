@@ -253,7 +253,17 @@ curl -fsS http://127.0.0.1:8080/v1/unload_lora_adapter \
 Use the ID returned by `GET /v1/models` for `MODEL_ID`. Omit `lora` to run the base model; use
 `GET /v1/lora_adapters` to list registered names. Registration and selection do not restart the engine. Load and unload require an idle worker; a busy worker returns HTTP 409.
 Use a trusted local server and configure authentication before exposing it beyond localhost. The fixed
-adapter workspace is reserved before sizing the expert cache, and cross-request prompt and conversation
-reuse is disabled in this mode. Omit `--lora-root` to retain the original serving path and cache policy.
+adapter workspace is reserved before sizing the expert cache.
+
+In LoRA mode, a prompt can reuse in-memory KV and DeltaNet state only from the same
+loaded adapter generation, or from the base model for a base request. Changing an
+adapter's files and reloading its name does not restore its previous state. A cache
+miss, including after eviction, reads the prompt again. Disk conversation caching
+is disabled. Direct decoding (`--spec 0` or `--spec 1`) uses the normal prompt-cache
+default. Set `--prompt-cache 0` for the cold control and use the
+[two-turn probe](qwen4-lora-prefix.md) to check reuse. Speculative reuse requires
+explicit `--drafter mtp` or `--drafter dflash2` and a positive `--prompt-cache N`.
+Auto-picked drafters and active DMTP use cold prompts in LoRA mode.
+Omit `--lora-root` for the original serving path and cache policy.
 
 See the [LoRA verification and benchmark procedure](qwen4-lora-qa.md) before relying on an adapted build.

@@ -28,6 +28,7 @@ public:
     bool load_lora(uint64_t generation, const std::string& path, std::string& err) override;
     bool unload_lora(uint64_t generation, std::string& err) override;
     bool set_lora(uint64_t generation, std::string& err) override;
+    void begin_lora_draft(int64_t resume) override;
     int batch_rows() const override;
     int batch_capacity() const override;
     int round_rows(int slots) const override;

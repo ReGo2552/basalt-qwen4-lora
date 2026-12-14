@@ -292,6 +292,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
 
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
+    bool prompt_cache_given = false, warm_drafter = false;
     const char* arch = adapter != nullptr ? adapter->arch() : nullptr;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -307,6 +308,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         model::FlagValue value;
         int code = 0;
         if (!model::read_flag(*row, arch, args, value, code)) return code;
+        if (row->id == model::Flag::prompt_cache) prompt_cache_given = true;
+        if (row->id == model::Flag::drafter)
+            warm_drafter = value.text && (!std::strcmp(value.text, "mtp") || !std::strcmp(value.text, "dflash2"));
         if (const std::optional<int> done = store_flag(*row, value, a, args, o, adapter, have_tokens)) return done;
     }
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
@@ -329,11 +333,20 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             basalt::log::error("basalt", "--lora-root needs --serve, one running request and an absolute directory");
             return 2;
         }
-        // Neither the live prefix nor parked state is keyed by generation. Read from position zero, also
-        // on a return to the base model. Zero these before sizing or opening any cache.
-        o.prompt_cache = 0;
-        o.conversation_cache_mib = o.conversation_cache_disk_mib = o.conversation_cache_prefault_mib = 0;
-        o.conversation_cache_slots = 0;
+        // Generation keys are local to this process. Never open a persistent tier, even for base.
+        o.conversation_cache_disk_mib = 0;
+        // A direct one-token window has no draft history. Speculative reuse is
+        // experimental: require a named, supported drafter and an explicit budget.
+        // Never infer that an auto-picked drafter is safe from the pack alone.
+        if (o.prompt_cache > 0 && (!o.spec_given || o.spec >= 2) && !(warm_drafter && prompt_cache_given)) {
+            basalt::log::info("basalt", "runtime LoRA: prefix reuse off; use --spec 0, or explicitly select "
+                                        "--drafter mtp or dflash2 and set --prompt-cache N");
+            o.prompt_cache = 0;
+        }
+        if (o.prompt_cache == 0) {
+            o.conversation_cache_mib = o.conversation_cache_prefault_mib = 0;
+            o.conversation_cache_slots = 0;
+        }
     }
     if (o.stall_seconds < 0) {
         basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);

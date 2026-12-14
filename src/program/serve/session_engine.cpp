@@ -10,12 +10,12 @@ int SessionRuntime::init_before_input() {
         return 1;
     }
     if (!o.lora_root.empty()) {
-        if (!session().supports_lora() || sessions_.size() != 1 || o.prompt_cache ||
-            o.conversation_cache_mib || o.conversation_cache_disk_mib) {
+        if (!session().supports_lora() || sessions_.size() != 1 || o.conversation_cache_disk_mib) {
             basalt::log::error("basalt serve", "this start cannot isolate runtime LoRA");
             return 2;
         }
-        basalt::log::info("basalt serve", "runtime LoRA: one request at a time; prompt and conversation reuse off");
+        basalt::log::info("basalt serve", "runtime LoRA: one request at a time; disk reuse off; %s",
+                          o.prompt_cache > 0 ? "memory prefixes isolated by adapter load" : "memory reuse off");
     }
     // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
     // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes

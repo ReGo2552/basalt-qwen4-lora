@@ -306,7 +306,7 @@ Flow Request::parse() {
     }
     if (!runtime_.o.lora_root.empty()) {
         std::string error;
-        if (!runtime_.slot_session(0).set_lora(req_lora, error)) {
+        if (!runtime_lora::bind_request(runtime_.slot_session(0), runtime_, req_lora, error)) {
             std::printf("ERR lora: %s\n", runtime_lora::reason(error).c_str());
             return Flow::next;
         }

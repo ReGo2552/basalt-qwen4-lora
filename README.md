@@ -1,4 +1,4 @@
-# Basalt with runtime LoRA for Qwen4-35B-A3B
+# Basalt: runtime LoRA and prefix caching for Qwen4-35B-A3B
 
 Build Basalt from this repository to load separate PEFT LoRA adapters on a
 Qwen4-35B-A3B NVFP4 model pack. Load and unload adapters while the server is
@@ -6,12 +6,32 @@ running, and select an adapter for each text request. Basalt applies the adapter
 
 This project is based on [Basalt commit `7e8de8d`](https://github.com/jesdga95/basalt/commit/7e8de8d2789489b3d27710851edc809abe1d0547).
 
+## Prefix cache preview
+
+In the [routed preview](https://github.com/ReGo2552/basalt-qwen4-lora/tree/v2-routed-preview),
+setting `--lora-root` forced Basalt to read the entire chat history on every request.
+The [original two-turn benchmark](https://github.com/ReGo2552/qwen4-35b-a3b-8gb-lab/blob/main/tests/15-basalt-routed-lora-8gb/REPORT.md#повторный-http-запрос-и-кэш-префикса)
+recorded 4,717 prompt tokens read and zero reused, even on the base model.
+
+With `--lora-root`, direct decoding (`--spec 0` or `--spec 1`) can reuse matching
+prefixes in memory by default. Keep the adapter loaded between turns and pass
+the same `lora` name in each request. The base model and each adapter load
+have separate cache identities. Unloading and reloading the same name starts a
+new identity. An evicted prefix is read again. Use `--prompt-cache 0` to disable
+reuse. Disk conversation caching stays off in LoRA mode.
+
+Speculative reuse is experimental. Explicitly name `--drafter mtp` or
+`--drafter dflash2` and set a positive `--prompt-cache N` to opt in. If the
+drafter is selected automatically, or if active drafting uses DMTP, the
+request reads from the start.
+
+Start with the [8K cold/warm comparison on WSL2](TESTING.md#prefix-cache-on-wsl2),
+then try a Pi session at 128K. The benchmark above measured the parent branch.
+
 ## Adapter support
 
-**Routed preview:** in addition to full-attention, DeltaNet and shared expert
-LoRA, this branch applies a separate low-rank update to the down projection of
-each expert selected for a token. The update runs in the GPU and CPU expert
-paths before mixing, without modifying the model pack.
+Basalt applies a separate low-rank update to the down projection of each
+expert selected for a token, before mixing the CPU and GPU results.
 
 | Module | Supported PEFT projections |
 | --- | --- |
@@ -28,10 +48,9 @@ LoRA, not DoRA, rsLoRA, adapter bias, vision or `lm_head`. The adapter may
 specify literal module paths for rank and alpha, not arbitrary regexes. Factor
 sizes must fit the limits below.
 
-**Serving limits:** one active text request, with queueing; no cross-request
-cache reuse in `--lora-root` mode. The device buffer holds 105 MiB of ordinary
-factors. The host registry holds up to eight loaded adapters and 512 MiB of
-combined FP32 factors. Routed factors for the active adapter share a single
+**Serving limits:** one active text request at a time; others queue.
+The device buffer holds 105 MiB of ordinary factors. The host registry holds
+up to eight loaded adapters and 512 MiB of combined FP32 factors. Routed factors for the active adapter share a single
 160 MiB mapped host memory window, allocated on the first routed load and freed
 after the last routed adapter is unloaded. The loader can refuse an adapter if
 pinnable RAM is too low. The cache planner reserves headroom for the adapter
@@ -48,8 +67,8 @@ Visual Studio 2022 with MSVC 19.44 or newer and CUDA integration on Windows. The
 [build guide](docs/building.md) covers the toolchain and Python environment.
 
 ```sh
-git clone --branch v2-routed-preview --single-branch https://github.com/ReGo2552/basalt-qwen4-lora.git basalt-lora-routed
-cd basalt-lora-routed
+git clone --branch v2-prefix-cache-preview --single-branch https://github.com/ReGo2552/basalt-qwen4-lora.git basalt-lora-prefix
+cd basalt-lora-prefix
 cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
 cmake --build --preset release
 ```
@@ -73,13 +92,14 @@ are verified by the probe.
 If you have not checked `trial-14` yet, use it to verify ordinary targets
 before trying the routed adapters. In PowerShell, from the checkout root,
 edit these paths and start the server with an 8K context and speculative
-decoding off. Leave the expert pool enabled.
+decoding off. This adapter test requires a **cold** server: keep `--prompt-cache 0`.
+Use the [separate probe](TESTING.md#prefix-cache-on-wsl2) to test prefix reuse.
 
 ```powershell
 $Pack = 'D:\models\Qwen4-35B-A3B-NVFP4.basalt'
 $QA = 'D:\models\adapters'
 uv sync --locked --group test
-.\bin\basalt.exe serve $Pack --host 127.0.0.1 --port 8080 --max-running 1 --max-context 8192 --kv nvfp4 --ple-io ram --spec 0 --reproducible --diag-fixed-experts --lora-root $QA
+.\bin\basalt.exe serve $Pack --host 127.0.0.1 --port 8080 --max-running 1 --max-context 8192 --kv nvfp4 --ple-io ram --spec 0 --reproducible --diag-fixed-experts --prompt-cache 0 --lora-root $QA
 ```
 
 In a second PowerShell, set the same two paths, choose the local folder name
@@ -105,18 +125,20 @@ to unload it. Requests without `lora` use the base model.
 
 ## Verification
 
-Basalt v0.7.3 built and linked on Linux in Release mode with CUDA 13.2 for
-`sm_120`. Five LoRA and five related CPU CTests passed. The Python suite passed
-39 tests plus four subtests. The native CPU pool tests passed for NVFP4 and
-MXFP8, and a simulated device failure exercised adapter rollback.
+The Qwen4-only Linux Release build linked with CUDA 13.2 for `sm_120`.
+Ten targeted CPU CTests and 44 Python tests plus four subtests passed.
+Six CUDA tests were skipped because the build host had no GPU driver.
 
-The CPU preflight passed with the real `trial-14`, `OpenUncensored` and
-`nchapman` adapter files. The independent mathematical reference checked all
-256 expert IDs on every routed target layer. These checks do not run the model.
+In the 8K two-turn test, the native request dispatcher reused 6,238 of 6,349
+tokens and read 111 new tokens on the second turn. Greedy tokens and logprobs
+matched the cold control. The test uses a stand-in model, so it checks state
+isolation and reuse, not real-model speed or numerics. The prefix-cache patch
+has not been run on an RTX 5060 or tested with a real model on GPU. Follow
+[TESTING.md](TESTING.md) to verify it on your setup.
 
-Four CUDA parity tests were skipped because the build host had no GPU.
-**Real GPU inference, Windows builds and long-context performance were not
-tested.** See [TESTING.md](TESTING.md) for the remaining RTX 5060 checks.
+For hardware measurements on the parent revision, see the owner's
+[WSL2 benchmark (`aa33b0f`)](https://github.com/ReGo2552/qwen4-35b-a3b-8gb-lab/blob/main/tests/15-basalt-routed-lora-8gb/REPORT.md).
+It used the RTX 5060 8 GB but did not exercise this branch's prefix cache.
 
 ## License
 

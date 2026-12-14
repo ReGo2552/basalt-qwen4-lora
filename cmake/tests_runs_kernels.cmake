@@ -249,6 +249,12 @@ if(Python3_Interpreter_FOUND)
                     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/flag_table_test.py
                             $<TARGET_FILE:flag_dump>)
     set_tests_properties(flag_table_test PROPERTIES TIMEOUT 60)
+    if(BASALT_MODEL_QWEN4EXP)
+      basalt_cpu_test(NAME lora_cache_flags_test
+                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/lora_cache_flags.py
+                              $<TARGET_FILE:flag_dump>)
+      set_tests_properties(lora_cache_flags_test PROPERTIES TIMEOUT 60)
+    endif()
     # --gap-warnings: its value is consumed and checked while parsing, with no model and no GPU
     basalt_cpu_test(NAME gap_warnings_flag_test
                     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gap_warnings_flag_test.py

@@ -36,6 +36,10 @@ rank coverage, capture/replay switch checks and microbench output with the GPU p
 
 ## Local HTTP check with a real pack
 
+The legacy `check_lora_http.py` is a **cold** adapter check. Keep `--prompt-cache 0` on
+the server for every command in this document, including the stock and pinned runs.
+Use the separate [two-turn test](qwen4-lora-prefix.md) to verify prefix reuse.
+
 Use a dedicated loopback server and a new, empty, operator-owned adapter directory. The test
 writes temporary PEFT files there, loads and unloads only its own names, and never starts or
 stops a server. It needs a single model, no other clients, and access to the exact served pack.
@@ -46,7 +50,7 @@ path of the NVFP4 pack and `QA` to the absolute test directory. Use the same pat
    fresh server for each run. These diagnostic flags fix expert execution for parity, not speed.
 
    ```sh
-   bin/basalt serve "$PACK" --host 127.0.0.1 --port 8080 --kv nvfp4 --max-context 8192 --max-running 1 --spec 0 --reproducible --diag-fixed-experts
+   bin/basalt serve "$PACK" --host 127.0.0.1 --port 8080 --kv nvfp4 --max-context 8192 --max-running 1 --spec 0 --reproducible --diag-fixed-experts --prompt-cache 0
    ```
 
    From the other terminal, run the first line for the unmodified build, the second for the candidate.
@@ -101,7 +105,7 @@ and 40 `mlp.shared_expert.down_proj`. A successful import alone does not establi
 first run `uv sync --group test`; in both terminals set `$Pack` and `$QA` to absolute paths. Start this server in one:
 
 ```powershell
-.\bin\basalt.exe serve $Pack --host 127.0.0.1 --port 8080 --max-running 1 --max-context 8192 --kv nvfp4 --ple-io ram --spec 0 --reproducible --diag-fixed-experts --lora-root $QA
+.\bin\basalt.exe serve $Pack --host 127.0.0.1 --port 8080 --max-running 1 --max-context 8192 --kv nvfp4 --ple-io ram --spec 0 --reproducible --diag-fixed-experts --prompt-cache 0 --lora-root $QA
 ```
 
 In the second terminal from the same directory:
@@ -174,7 +178,7 @@ checks, remove the diagnostic flags. Start with `--max-context 32768`, then 1310
 only if memory permits. The last configuration is:
 
 ```sh
-bin/basalt serve "$PACK" --host 127.0.0.1 --port 8080 --kv nvfp4 --kv-resident 20480 --max-context 262144 --ple-io ram --ram-reserve-mib 3072 --drafter dflash2 --max-running 1 --lora-root "$QA"
+bin/basalt serve "$PACK" --host 127.0.0.1 --port 8080 --kv nvfp4 --kv-resident 20480 --max-context 262144 --ple-io ram --ram-reserve-mib 3072 --drafter dflash2 --max-running 1 --prompt-cache 0 --lora-root "$QA"
 ```
 
 Use a fresh server for **each** sample, with identical UTF-8 prompt files and output cap.
@@ -189,7 +193,8 @@ python tests/models/qwen4exp/check_lora_http.py --sample a --root "$QA" --prompt
   without LoRA; then measure enabling the feature with no selection; finally compare stock versus
   selected A on the enabled candidate. Match expert placement in each pair and keep all four raw
   records. Record revisions, pack hash, OS, driver, command, GPU power limit, actual expert slots,
-  peak VRAM, host RAM and any paging. Note the extra cost of disabling reuse on multi-turn prompts.
+  peak VRAM, host RAM and any paging. Keep cold timings separate from
+  the [warm WSL2 runs](qwen4-lora-prefix-acceptance.md).
 - Record adapter load time separately. Report actual `prompt_n`, `prompt_ms`, `predicted_n`,
   `predicted_ms`, decode windows and draft counts, not just tokens/s. Verify the input length;
   setting the capacity alone does not test a long context. Leave room for chat framing and outputs.
