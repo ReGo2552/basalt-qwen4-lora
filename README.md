@@ -5,6 +5,62 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integra
 (Arm64, sm_121), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
 
+## Experimental fork: runtime LoRA for Qwen4-35B-A3B
+
+This branch is based on upstream Basalt `7e8de8d`. Load and unload separate PEFT adapters at runtime and
+select one per text request; the `.basalt` pack and its quantized weights are never rewritten. The branch
+supports ordinary rank 1–128 LoRA on QSA `q_proj/k_proj/v_proj/o_proj`, not GDN, experts, vision targets,
+or `lm_head`. It runs on one GPU with one active request; concurrent clients may queue. The opt-in mode
+disables cross-request cache reuse. Use an operator-owned local adapter directory and keep the test server
+on loopback.
+
+### Verify on Windows / RTX 5060
+
+From a Visual Studio Developer PowerShell with CUDA 13, CMake 3.30+ and `uv` installed, build this branch
+rather than the upstream release binary:
+
+```powershell
+cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
+cmake --build --preset release
+ctest --test-dir build -C Release --output-on-failure -R '^(qwen4exp_lora_peft_test|lora_protocol_test|qsa_lora_parity)$'
+```
+
+A skipped GPU test is not a pass. For the first actual model run, use your existing Qwen4 NVFP4 pack and
+a compatible adapter such as [harness-hub/pi-adapted](https://huggingface.co/harness-hub/Qwen4-35B-A3B-pi-adapted).
+Place `adapter_config.json` and `adapter_model.safetensors` under `$Adapters\pi`. Use real files, not
+links, and replace the paths below:
+
+```powershell
+$Pack = 'D:\models\Qwen4-35B-A3B-NVFP4.basalt'
+$Adapters = 'D:\models\adapters'
+.\bin\basalt.exe serve $Pack --host 127.0.0.1 --port 8080 --max-running 1 --max-context 8192 --kv nvfp4 --ple-io ram --spec 0 --lora-root $Adapters
+```
+
+From another PowerShell, compare the same greedy request without LoRA, with LoRA, then without it again:
+
+```powershell
+$Api = 'http://127.0.0.1:8080/v1'
+$Model = (Invoke-RestMethod "$Api/models").data[0].id
+$Body = @{model=$Model; messages=@(@{role='user';content='Write a small Go unit test.'}); temperature=0; max_tokens=96; logprobs=$true; top_logprobs=3}
+function Invoke-Chat { Invoke-RestMethod "$Api/chat/completions" -Method Post -ContentType 'application/json' -Body ($Body | ConvertTo-Json -Depth 6) }
+$Base = Invoke-Chat
+Invoke-RestMethod "$Api/load_lora_adapter" -Method Post -ContentType 'application/json' -Body '{"lora_name":"pi"}'
+$Body.lora = 'pi'
+$Adapted = Invoke-Chat
+$Body.Remove('lora')
+$Again = Invoke-Chat
+Invoke-RestMethod "$Api/unload_lora_adapter" -Method Post -ContentType 'application/json' -Body '{"lora_name":"pi"}'
+```
+
+Compare `choices[0].logprobs.content`, not just visible text: the same tokens can have different log
+probabilities. The two base requests should agree under the same deterministic configuration. Use the
+[verification guide](docs/models/qwen4-lora-qa.md) for two adapters, unloading, MTP/DFlash2 and the
+[8 GB lab profile](https://github.com/ReGo2552/qwen4-35b-a3b-8gb-lab).
+
+**Validation so far:** changed C++/CUDA files compiled; CPU loader and protocol tests passed. HTTP
+adapter selection, isolation and unload passed with a test backend. The full executable build,
+real GPU inference, and 128K/256K performance are not established by these checks.
+
 <p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
 
 **Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
