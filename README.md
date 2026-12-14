@@ -1,146 +1,103 @@
 # Basalt: runtime LoRA and prefix caching for Qwen4-35B-A3B
 
-Build Basalt from this repository to load separate PEFT LoRA adapters on a
-Qwen4-35B-A3B NVFP4 model pack. Load and unload adapters while the server is
-running, and select an adapter for each text request. Basalt applies the adapter in memory.
+Fork of [Basalt (`7e8de8d`)](https://github.com/jesdga95/basalt/commit/7e8de8d2789489b3d27710851edc809abe1d0547) that adds hot-swappable runtime PEFT LoRA adapters (including routed MoE experts) and generation-isolated in-memory prefix caching for `Qwen4-35B-A3B` NVFP4/MXFP8 packs.
 
-This project is based on [Basalt commit `7e8de8d`](https://github.com/jesdga95/basalt/commit/7e8de8d2789489b3d27710851edc809abe1d0547).
+Load and unload adapters over HTTP while the server is running, select an adapter per request with `"lora"`, and reuse warm conversation prefixes in memory without leaking KV state across the base model or different adapter loads.
 
-## Prefix cache preview
+## What this fork supports
 
-In the [routed preview](https://github.com/ReGo2552/basalt-qwen4-lora/tree/v2-routed-preview),
-setting `--lora-root` forced Basalt to read the entire chat history on every request.
-The [original two-turn benchmark](https://github.com/ReGo2552/qwen4-35b-a3b-8gb-lab/blob/main/tests/15-basalt-routed-lora-8gb/REPORT.md#повторный-http-запрос-и-кэш-префикса)
-recorded 4,717 prompt tokens read and zero reused, even on the base model.
+### Adapter modules
 
-With `--lora-root`, direct decoding (`--spec 0` or `--spec 1`) can reuse matching
-prefixes in memory by default. Keep the adapter loaded between turns and pass
-the same `lora` name in each request. The base model and each adapter load
-have separate cache identities. Unloading and reloading the same name starts a
-new identity. An evicted prefix is read again. Use `--prompt-cache 0` to disable
-reuse. Disk conversation caching stays off in LoRA mode.
+Basalt applies low-rank deltas in memory across all four module families of `Qwen4-35B-A3B` (including routed expert down projections before CPU/GPU result reduction):
 
-Speculative reuse is experimental. Explicitly name `--drafter mtp` or
-`--drafter dflash2` and set a positive `--prompt-cache N` to opt in. If the
-drafter is selected automatically, or if active drafting uses DMTP, the
-request reads from the start.
-
-Start with the [8K cold/warm comparison on WSL2](TESTING.md#prefix-cache-on-wsl2),
-then try a Pi session at 128K. The benchmark above measured the parent branch.
-
-## Adapter support
-
-Basalt applies a separate low-rank update to the down projection of each
-expert selected for a token, before mixing the CPU and GPU results.
-
-| Module | Supported PEFT projections |
+| Module | Supported PEFT targets |
 | --- | --- |
 | Full attention (QSA) | `self_attn.q_proj`, `self_attn.k_proj`, `self_attn.v_proj`, `self_attn.o_proj` |
 | DeltaNet (GDN) | `linear_attn.out_proj` |
 | Shared expert | `mlp.shared_expert.down_proj` |
 | Routed experts | `mlp.experts.down_proj` via `target_parameters` |
 
-**Routed requirements:** Qwen4-35B-A3B, one GPU, expert pool enabled (do not
-set `--no-pool`) and uniform **native NVFP4 or MXFP8** experts on every routed
-target layer. Routed factors use the logical expert ID, not the VRAM slot.
-Unsupported layers or formats reject the entire adapter. Use standard PEFT
-LoRA, not DoRA, rsLoRA, adapter bias, vision or `lm_head`. The adapter may
-specify literal module paths for rank and alpha, not arbitrary regexes. Factor
-sizes must fit the limits below.
+**Requirements and limits:**
+- Target model: `Qwen4-35B-A3B`, single GPU, expert pool enabled (do not pass `--no-pool`), uniform native `NVFP4` or `MXFP8` experts on every routed target layer.
+- Standard PEFT LoRA only (no DoRA, rsLoRA, adapter bias, vision targets, or `lm_head`).
+- One active text request at a time (`--max-running 1`); additional requests queue.
+- Memory bounds: `105 MiB` VRAM for ordinary factors, up to `8` loaded generations and `512 MiB` combined host FP32 factors, and one shared `160 MiB` mapped host window (`cudaHostAllocMapped`) for the active routed adapter.
 
-**Serving limits:** one active text request at a time; others queue.
-The device buffer holds 105 MiB of ordinary factors. The host registry holds
-up to eight loaded adapters and 512 MiB of combined FP32 factors. Routed factors for the active adapter share a single
-160 MiB mapped host memory window, allocated on the first routed load and freed
-after the last routed adapter is unloaded. The loader can refuse an adapter if
-pinnable RAM is too low. The cache planner reserves headroom for the adapter
-copies and mapping; the 160 MiB of factors is not a VRAM allocation.
+### Prefix caching with runtime LoRA
 
-If you only want the earlier source with DeltaNet and shared experts, use
-[`v2-preview`](https://github.com/ReGo2552/basalt-qwen4-lora/tree/v2-preview).
+- Every adapter load receives a monotonic process-local `generation` ID (returned in the load response and in the `X-LoRA-Generation` header). Generation `0` is the base model.
+- Live KV state and parked RAM checkpoints are strictly keyed by `generation`. Switching between `base` and an adapter, or unloading and reloading the same adapter name, never reuses another generation's prefix.
+- Disk conversation cache stays disabled in LoRA mode.
+- Direct decoding (`--spec 0` or `--spec 1`) enables in-memory prefix reuse by default.
+- Speculative decoding with prefix reuse requires naming a supported drafter (`--drafter mtp` or `--drafter dflash2`) and explicitly passing a positive `--prompt-cache N`. Auto-selected drafters and `DMTP` fall back to cold reads.
 
 ## Build
 
-Use an NVIDIA Blackwell GPU with CUDA 13.0 or newer, CMake 3.30 or newer,
-and Python 3.12 or newer. Use Ninja and GCC 13 or newer on Linux, or
-Visual Studio 2022 with MSVC 19.44 or newer and CUDA integration on Windows. The
-[build guide](docs/building.md) covers the toolchain and Python environment.
+Requires an NVIDIA Blackwell GPU (`sm_120`) with CUDA 13.0+, CMake 3.30+, and Python 3.12+. Use Ninja + GCC 13+ on Linux/WSL2, or Visual Studio 2022 (MSVC 19.44+) with CUDA integration on Windows. See [docs/building.md](docs/building.md) for full toolchain instructions.
 
 ```sh
-git clone --branch v2-prefix-cache-preview --single-branch https://github.com/ReGo2552/basalt-qwen4-lora.git basalt-lora-prefix
-cd basalt-lora-prefix
+git clone https://github.com/ReGo2552/basalt-qwen4-lora.git
+cd basalt-qwen4-lora
 cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
 cmake --build --preset release
 ```
 
-The build produces `bin/basalt` on Linux and `bin\basalt.exe` on Windows.
+The build outputs `bin/basalt` on Linux/WSL2 and `bin\basalt.exe` on Windows.
 
-## Verify on Windows / RTX 5060
+## Quickstart: serving an adapter on RTX 5060 8 GB (WSL2)
 
-Use your [Qwen4-35B-A3B NVFP4 pack](docs/models/qwen4-35b-a3b.md). In a
-dedicated adapter directory, create a child folder named for the chosen fixture.
-Put its unmodified `adapter_config.json` and `adapter_model.safetensors` there
-as regular files, not links. The [pinned revisions](docs/models/qwen4-lora-qa.md#routed-expert-checks)
-are verified by the probe.
+Place each adapter in its own subfolder inside a trusted `--lora-root` directory (regular `adapter_config.json` and `adapter_model.safetensors` files, not symlinks).
 
-| Local folder | Adapter | Routed layers |
-| --- | --- | ---: |
-| `trial-14` | [ARA, first release](https://huggingface.co/rockerBOO/Qwen4-35B-A3B-heretic-ara-lora/tree/66775e2a78b790da56612f521cb99fef810e4a66/trial-14) | 0 |
-| `OpenUncensored` | [FP32, 9ee1c4d](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA/tree/9ee1c4d4a1857b24a48693361224671d3b54e30c) | 26 |
-| `nchapman` | [Heretic, BF16, 42da444](https://huggingface.co/nchapman/Qwen4-35B-A3B-Heretic-LoRA/tree/42da444aaa30ef26484db17e8960667bc9067ecc) | 31 |
+Recommended 128K profile on 8 GB VRAM + ~23 GiB WSL2 RAM (`--drafter mtp --spec 4` keeps 0 experts on SSD and gives the highest overall speed):
 
-If you have not checked `trial-14` yet, use it to verify ordinary targets
-before trying the routed adapters. In PowerShell, from the checkout root,
-edit these paths and start the server with an 8K context and speculative
-decoding off. This adapter test requires a **cold** server: keep `--prompt-cache 0`.
-Use the [separate probe](TESTING.md#prefix-cache-on-wsl2) to test prefix reuse.
+```sh
+PACK=/mnt/g/models/Qwen4-35B-A3B-Basalt/Qwen4-35B-A3B-NVFP4.basalt
+LORA_ROOT=/path/to/adapters
 
-```powershell
-$Pack = 'D:\models\Qwen4-35B-A3B-NVFP4.basalt'
-$QA = 'D:\models\adapters'
-uv sync --locked --group test
-.\bin\basalt.exe serve $Pack --host 127.0.0.1 --port 8080 --max-running 1 --max-context 8192 --kv nvfp4 --ple-io ram --spec 0 --reproducible --diag-fixed-experts --prompt-cache 0 --lora-root $QA
+./bin/basalt serve "$PACK" \
+  --alias qwen4-35b-a3b-nvfp4 \
+  --host 127.0.0.1 --port 8080 \
+  --max-running 1 --max-context 131072 \
+  --kv nvfp4 --kv-resident 20480 --ple-io direct --pool-workers 4 \
+  --drafter mtp --spec 4 --prompt-cache 6 \
+  --lora-root "$LORA_ROOT"
 ```
 
-In a second PowerShell, set the same two paths, choose the local folder name
-and run the probe against the idle server:
+For 256K context in WSL2, change only `--max-context 262144` (see benchmarks below for the WSL2 RAM tradeoff). Keep automatic expert placement enabled; do not copy diagnostic flags such as `--adapt-swaps 0` or `--expert-cache ...` into normal runs.
 
-```powershell
-$Adapter = 'OpenUncensored'
-.\.venv\Scripts\python.exe tests/models/qwen4exp/check_lora_http.py --root $QA --pack $Pack --pinned $Adapter --draft off > "$Adapter-direct.json"
+Once `[server] weights  loaded` appears, register an adapter while the server is idle:
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/load_lora_adapter \
+  -H 'Content-Type: application/json' \
+  -d '{"lora_name":"OpenUncensored"}'
 ```
 
-The first diagnostic run uses GPU prompt computation and CPU verifier experts.
-The probe verifies the adapter files, checks that the pack hash is unchanged,
-and compares the base model, trained adapter and synthetic single-target
-adapters. Repeat with `nchapman`, then follow [TESTING.md](TESTING.md) to check
-mixed GPU/CPU placement. Do not copy diagnostic flags into performance runs.
+Select it per request by adding `"lora": "OpenUncensored"` to `POST /v1/chat/completions` (requests without `"lora"` run the base model; verify the `X-LoRA-Generation` response header). Unload via `POST /v1/unload_lora_adapter` with the same JSON body.
 
-## Serve with an adapter
+## Tested adapters
 
-Send `{"lora_name":"OpenUncensored"}` to `POST /v1/load_lora_adapter` while the
-server is idle. Set `"lora":"OpenUncensored"` in the body of `POST /v1/chat/completions`
-to select it. Send the same load body to `POST /v1/unload_lora_adapter`
-to unload it. Requests without `lora` use the base model.
+| Local folder | Adapter | Rank | Routed layers | Routed footprint (FP32) |
+| --- | --- | ---: | ---: | ---: |
+| `trial-14` | [ARA, first release](https://huggingface.co/rockerBOO/Qwen4-35B-A3B-heretic-ara-lora/tree/66775e2a78b790da56612f521cb99fef810e4a66/trial-14) | 50 | 0 | 0 MiB (66.4 MiB ordinary) |
+| `OpenUncensored` | [FP32, `9ee1c4d`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA/tree/9ee1c4d4a1857b24a48693361224671d3b54e30c) | 2 | 26 | 130.0 MiB (1.7 MiB ordinary) |
+| `nchapman` | [Heretic, BF16, `42da444`](https://huggingface.co/nchapman/Qwen4-35B-A3B-Heretic-LoRA/tree/42da444aaa30ef26484db17e8960667bc9067ecc) | 2 | 31 | 155.0 MiB (2.1 MiB ordinary) |
 
-## Verification
+## Measured performance (RTX 5060 8 GB, WSL2 ~23 GiB RAM)
 
-The Qwen4-only Linux Release build linked with CUDA 13.2 for `sm_120`.
-Ten targeted CPU CTests and 44 Python tests plus four subtests passed.
-Six CUDA tests were skipped because the build host had no GPU driver.
+Single-slot auto placement (`--kv nvfp4 --kv-resident 20480 --ple-io direct --pool-workers 4 --prompt-cache 6`), `temperature=0`, `enable_thinking=False`, 256 generated tokens, 3-turn 32.5K conversation (`T1` cold, `T2`/`T3` warm with ~33K cached tokens):
 
-In the 8K two-turn test, the native request dispatcher reused 6,238 of 6,349
-tokens and read 111 new tokens on the second turn. Greedy tokens and logprobs
-matched the cold control. The test uses a stand-in model, so it checks state
-isolation and reuse, not real-model speed or numerics. The prefix-cache patch
-has not been run on an RTX 5060 or tested with a real model on GPU. Follow
-[TESTING.md](TESTING.md) to verify it on your setup.
+| Profile | Adapter | Experts on SSD | Short Go / RU decode | 32.5K cold prefill / decode | 32.5K warm T2 / T3 decode (TTFT) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 128K DFlash 2 (no `--lora-root`) | `base` | 197 (0.3 GiB) | 64.3 / 59.6 tok/s | 1,034 / 72.3 tok/s | 83.1 / 105.8 tok/s (0.40-0.49 s) |
+| 128K DFlash 2 (`--lora-root`) | `OpenUncensored` | 309 (0.5 GiB) | 74.8 / 65.1 tok/s | 1,058 / 84.8 tok/s | 89.2 / 120.8 tok/s (0.34-0.35 s) |
+| **128K MTP (`--lora-root`)** | `OpenUncensored` | **0** | **86.6 / 73.8 tok/s** | **1,082 / 82.4 tok/s** | **91.5 / 113.5 tok/s (0.36-0.40 s)** |
+| 256K MTP (`--lora-root`) | `OpenUncensored` | 905 (1.5 GiB) | 38.5 / 49.7 tok/s | 782 / 57.7 tok/s | 69.5 / 83.0 tok/s (0.51-0.53 s) |
+| 256K MTP (`--lora-root`) | `nchapman` | 905 (1.5 GiB) | 60.8 / 56.2 tok/s | 783 / 59.0 tok/s | 71.5 / 88.5 tok/s (0.46-0.51 s) |
+| 256K DFlash 2 (`--lora-root`) | `OpenUncensored` | 1,296 (2.1 GiB) | 30.9 / 39.5 tok/s | 687 / 61.2 tok/s | 65.9 / 81.1 tok/s (0.50-0.53 s) |
 
-For hardware measurements on the parent revision, see the owner's
-[WSL2 benchmark (`aa33b0f`)](https://github.com/ReGo2552/qwen4-35b-a3b-8gb-lab/blob/main/tests/15-basalt-routed-lora-8gb/REPORT.md).
-It used the RTX 5060 8 GB but did not exercise this branch's prefix cache.
+Full methodology, ablation against `--adapt-swaps 0`, and adapter comparison live in [Test 16 of `qwen4-35b-a3b-8gb-lab`](https://github.com/ReGo2552/qwen4-35b-a3b-8gb-lab/blob/main/tests/16-basalt-lora-prefix-cache-8gb/REPORT.md). For unit, kernel parity, and HTTP probe procedures, see [TESTING.md](TESTING.md) and [docs/models/qwen4-lora-prefix.md](docs/models/qwen4-lora-prefix.md).
 
 ## License
 
-[MIT](LICENSE). See [third-party licenses](THIRD_PARTY_LICENSES). Model and
-adapter weights are obtained separately under their own licenses.
+[MIT](LICENSE). See [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). Model and adapter weights are obtained separately under their own licenses.
