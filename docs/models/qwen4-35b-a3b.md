@@ -210,7 +210,8 @@ The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, n
 For text requests on a single GPU, `basalt serve` can apply ordinary PEFT LoRA to this model's full-attention
 QSA `q_proj`, `k_proj`, `v_proj` and `o_proj` without modifying the model pack or its quantized weights.
 Use `--max-running 1`; requests can queue but cannot run in parallel on this worker. GDN, experts, indexer,
-vision and `lm_head` adapter targets are not supported. An adapter with an unsupported target is refused in full.
+vision and `lm_head` adapter targets are not supported. Rank 1–128 is supported, using a single rank and scale
+per adapter; rsLoRA, DoRA and adapter bias are not supported. An adapter with an unsupported target is refused in full.
 
 Put trusted adapters in named subdirectories under one absolute directory. Each requires `adapter_config.json`
 and `adapter_model.safetensors`. For example, with `/models/adapters/pi` already populated:

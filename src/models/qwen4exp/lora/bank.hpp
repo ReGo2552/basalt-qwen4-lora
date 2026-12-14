@@ -20,7 +20,6 @@ public:
     bool select(std::uint64_t generation, std::string& err);
 
 private:
-    static constexpr std::size_t kDeviceBytes = 128u << 20;
     static constexpr std::size_t kHostBytes = 512u << 20;
     static constexpr std::size_t kAdapters = 8;
     Device device_;

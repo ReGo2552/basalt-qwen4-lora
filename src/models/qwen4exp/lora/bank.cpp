@@ -1,13 +1,12 @@
 #include "bank.hpp"
 
-#include <cuda_runtime.h>
 #include <exception>
 #include <utility>
 
 namespace basalt::models::qwen4exp::lora {
 
 bool Bank::init(core::ModelGeometry& g, std::string& err) {
-    return device_.init(g, err, kDeviceBytes);
+    return device_.init(g, err);
 }
 
 bool Bank::load(std::uint64_t generation, const std::string& dir, std::string& err) {
@@ -23,7 +22,7 @@ bool Bank::load(std::uint64_t generation, const std::string& dir, std::string& e
         Adapter adapter;
         if (!load_peft(dir, adapter, err)) return false;
         const std::size_t bytes = Device::bytes(adapter);
-        if (bytes == 0 || bytes > kDeviceBytes || bytes > kHostBytes - host_bytes_) {
+        if (bytes == 0 || bytes > Device::max_bytes() || bytes > kHostBytes - host_bytes_) {
             err = "LoRA exceeds the configured adapter memory budget";
             return false;
         }
@@ -62,12 +61,6 @@ bool Bank::select(std::uint64_t generation, std::string& err) {
         adapter = &it->second.adapter;
     }
     if (selected_ && *selected_ == generation) return true;
-    const auto status = cudaDeviceSynchronize();
-    if (status != cudaSuccess) {
-        err = std::string("cannot settle CUDA before switching LoRA: ") + cudaGetErrorString(status);
-        selected_.reset();
-        return false;
-    }
     selected_.reset();
     if (!device_.bind(adapter, err)) return false;
     selected_ = generation;
