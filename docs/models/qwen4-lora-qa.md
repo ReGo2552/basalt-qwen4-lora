@@ -135,6 +135,13 @@ Put the two files from each pinned revision in its own direct child directory un
 | `OpenUncensored` | [FP32, 9ee1c4d](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA/tree/9ee1c4d4a1857b24a48693361224671d3b54e30c) | 52 + 26 |
 | `nchapman` | [BF16, 42da444](https://huggingface.co/nchapman/Qwen4-35B-A3B-Heretic-LoRA/tree/42da444aaa30ef26484db17e8960667bc9067ecc) | 62 + 31 |
 
+For a smaller ordinary factor arena, test `--lora-vram-mib 4` with these two revisions.
+Their non-routed FP32 factors need 1,810,432 and 2,158,592 bytes respectively; only one
+generation is bound at a time. Loading `trial-14` (69,632,000 bytes) should now fail and
+leave the loaded adapters usable. Restart with at least `--lora-vram-mib 67` for all three,
+or omit the option for the 105 MiB default. Routed host factors, descriptors and scratch
+are separate. Compare startup cache slots with `--expert-cache auto`; a fixed count stays fixed.
+
 Both have rank 2 per expert and scale 1. The oracle reads the on-disk A as `[expert,rank,in]`
 and B as `[out,rank,expert]`, following [PEFT 0.22 ParamWrapper](https://github.com/huggingface/peft/blob/v0.22.0/src/peft/tuners/lora/layer.py#L2447-L2481).
 It compares all logical IDs in permuted order using FP64 against the imported FP32 factors,

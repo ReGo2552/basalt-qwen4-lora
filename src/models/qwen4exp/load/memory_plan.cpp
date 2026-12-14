@@ -259,7 +259,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits
     if (!o.lora_root.empty()) {
-        c.workspace += core::cuda_malloc_bytes(lora::Device::max_bytes() + lora::Device::overhead()) +
+        c.workspace += core::cuda_malloc_bytes(lora::Bank::ordinary_bytes(o.lora_vram_mib) + lora::Device::overhead()) +
                        lora::Bank::late_vram();
         p.host.pinned += lora::Device::kRoutedBytes;   // peak, when a routed adapter has been loaded
     }

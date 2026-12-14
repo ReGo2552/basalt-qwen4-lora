@@ -33,20 +33,21 @@ struct Fixtures {
         std::error_code ec;
         if (!root.empty()) fs::remove_all(root, ec);
     }
-    std::string write(bool routed) {
+    std::string write(bool routed, int rank = 1) {
         if (root.empty()) {
             const auto temp = fs::temp_directory_path() / ("basalt-bank-" +
                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
             require(fs::create_directory(temp), "cannot create fixture root");
             root = temp;
         }
-        const auto dir = root / (routed ? "routed" : "ordinary");
+        const auto dir = root / ((routed ? "routed" : "ordinary") + std::to_string(rank));
         require(fs::create_directory(dir), "cannot create fixture");
         std::ofstream cfg(dir / "adapter_config.json", std::ios::binary);
-        cfg << R"({"base_model_name_or_path":"Qwen/Qwen4-35B-A3B","peft_type":"LORA","r":1,"lora_alpha":2,)"
+        cfg << R"({"base_model_name_or_path":"Qwen/Qwen4-35B-A3B","peft_type":"LORA","r":)" << rank
+            << R"(,"lora_alpha":2,)"
             << (routed ? R"("target_modules":[],"target_parameters":["model.language_model.layers.0.mlp.experts.down_proj"]})"
                        : R"("target_modules":["down_proj"]})");
-        const int n = routed ? 256 : 1;
+        const int n = (routed ? 256 : 1) * rank;
         const std::string path = std::string("base_model.model.model.language_model.layers.0.mlp.") +
                                  (routed ? "experts" : "shared_expert.down_proj");
         const int a = 512 * n * 2, total = a + 2048 * n * 2;
@@ -136,6 +137,29 @@ void test(const std::string& ordinary, const std::string& first, const std::stri
     require(without_pool.init(g, err, false) && !without_pool.load(5, first, err) &&
             err.find("--no-pool") != std::string::npos, "routed generation without expert pool");
 }
+
+void test_budget() {
+    Fixtures f;
+    const auto small = f.write(false);
+    const auto large = f.write(false, 128); // ordinary: 128 * (512 + 2048) floats
+    const auto expert = f.write(true);     // routed: 2.5 MiB, charged independently
+    layout(GGML_TYPE_NVFP4);
+    basalt::core::ModelGeometry g;
+    std::string err;
+    Bank b;
+    require(Bank::ordinary_bytes(0) == Device::max_bytes() && Bank::ordinary_bytes(1) == (1u << 20), "arena size");
+    require(!b.init(g, err, true, 106), "oversized reserve was silently clipped");
+    require(b.init(g, err, true, 1) && b.select(0, err), "small reserve on base");
+    require(b.load(1, small, err) && b.select(1, err) && bound, "small generation");
+    const auto* active = bound;
+    const int before = binds;
+    require(!b.load(2, large, err) && err.find("1310720 bytes") != std::string::npos &&
+            err.find("1048576 bytes") != std::string::npos && err.find("--lora-vram-mib 2") != std::string::npos,
+            "missing reserve failure diagnosis");
+    require(!b.select(2, err) && b.select(1, err) && bound == active && binds == before && !mapped, "failed admission side effects");
+    require(b.load(2, expert, err) && b.select(2, err) && mapped, "charged routed weights to ordinary VRAM");
+    require(b.select(0, err) && !bound && b.unload(2, err) && b.unload(1, err) && !mapped, "compact arena teardown");
+}
 }  // namespace
 
 namespace basalt::core {
@@ -148,7 +172,8 @@ bool host_pin_budget(uint64_t& limit, std::string& why) {
 
 namespace basalt::models::qwen4exp::lora {
 Device::~Device() = default;
-bool Device::init(core::ModelGeometry&, std::string&, size_t) {
+bool Device::init(core::ModelGeometry&, std::string&, size_t reserve) {
+    capacity_ = reserve ? reserve : max_bytes();
     ready_ = true;
     return true;
 }
@@ -184,6 +209,7 @@ bool Device::bind(const Adapter* a, std::string& err) {
         err = "injected copy error";
         return false;
     }
+    require(!a || bytes(*a) <= capacity_, "ordinary upload beyond reserve");
     require(!a || !routed_bytes(*a) || mapped, "routed bind before mapping");
     ready_ = true;
     bound = a;
@@ -204,7 +230,8 @@ int main(int argc, char** argv) {
             const auto routed = f.write(true);
             test(f.write(false), routed, routed);
         }
-        std::puts("LoRA bank: PEFT, format admission, mapped lifetime and rollback OK (mock CUDA)");
+        test_budget();
+        std::puts("LoRA bank: PEFT, arena admission, mapped lifetime and rollback OK (mock CUDA)");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "qwen4exp_lora_bank_test: %s\n", e.what());

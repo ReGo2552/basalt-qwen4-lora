@@ -57,9 +57,10 @@ int main() {
         ("basalt lora " + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     CHECK(fs::create_directory(temp));
     Scratch scratch{temp};
-    const auto dir = temp / "root" / "task.v1";
+    const auto parent = temp / u8"LoRA \u0416 \u65e5";
+    const auto dir = parent / "task.v1";
     fs::create_directories(dir);
-    std::string root = lora::utf8(temp / "root"), rel = "relative";
+    std::string root = lora::utf8(parent), rel = "relative";
     CHECK(!lora::canonical_root(rel) && lora::canonical_root(root));
     Session session;
     Cache cache;
@@ -82,6 +83,20 @@ int main() {
         fs::remove(dir / "adapter_model.safetensors");
     }
     std::ofstream(dir / "adapter_model.safetensors") << "data";
+    // Both native and generic spelling of the operator's root must find the same child.
+    // On drive paths also vary the drive letter, but do not fold the adapter name.
+    const auto generic = (parent / "." / "").generic_u8string();
+    std::string alternate(generic.begin(), generic.end()), resolved;
+    if (alternate.size() > 2 && alternate[1] == ':') {
+        char& drive = alternate.front();
+        if (drive >= 'A' && drive <= 'Z') drive = static_cast<char>(drive + ('a' - 'A'));
+        else if (drive >= 'a' && drive <= 'z') drive = static_cast<char>(drive - ('a' - 'A'));
+    }
+    CHECK(lora::canonical_root(alternate));
+    CHECK(lora::directory(alternate, "task.v1", resolved));
+    CHECK(fs::equivalent(fs::path(std::u8string(resolved.begin(), resolved.end())), dir));
+    fs::create_directory_symlink(dir, parent / "linked", ec);
+    if (!ec) CHECK(cmd("LORA LOAD 1 linked").starts_with("LORA ERR "));
     session.enabled = false;
     CHECK(cmd("LORA LOAD 1 task.v1").starts_with("LORA ERR "));
     session.enabled = true;

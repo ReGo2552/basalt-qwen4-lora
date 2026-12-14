@@ -75,7 +75,7 @@ class LoRA(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name) / "LoRA adapters"
+        self.root = Path(tmp.name) / "LoRA adapters \u0416 \u65e5"
         for name in ("A", "B", "invalid", "wrongack"):
             d = self.root / name
             d.mkdir(parents=True)

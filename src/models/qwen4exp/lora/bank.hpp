@@ -15,7 +15,11 @@ namespace basalt::models::qwen4exp::lora {
 // Owned by one startup and called by its single-slot serving thread after the previous request has drained.
 class Bank {
 public:
-    bool init(core::ModelGeometry& g, std::string& err, bool allow_routed = true);
+    // The dry run and the live arena share this budget, excluding descriptor and workspace overhead.
+    static std::size_t ordinary_bytes(int mib) {
+        return mib ? (std::size_t) mib << 20 : Device::max_bytes();
+    }
+    bool init(core::ModelGeometry& g, std::string& err, bool allow_routed = true, int ordinary_mib = 0);
     bool load(std::uint64_t generation, const std::string& dir, std::string& err);
     bool unload(std::uint64_t generation, std::string& err);
     bool select(std::uint64_t generation, std::string& err);

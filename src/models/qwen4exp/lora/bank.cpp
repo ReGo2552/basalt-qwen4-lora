@@ -28,12 +28,17 @@ bool routed_layer(int layer) {
 }
 }  // namespace
 
-bool Bank::init(core::ModelGeometry& g, std::string& err, bool allow_routed) {
-    if (!device_.init(g, err)) return false;
+bool Bank::init(core::ModelGeometry& g, std::string& err, bool allow_routed, int ordinary_mib) {
+    const auto reserve = ordinary_bytes(ordinary_mib);
+    if (reserve > Device::max_bytes()) {
+        err = "LoRA ordinary VRAM reserve exceeds the supported size";
+        return false;
+    }
+    if (!device_.init(g, err, reserve)) return false;
     allow_routed_ = allow_routed;
     basalt::log::info("basalt lora", "reserved %zu B of VRAM (including %zu B descriptors and workspace); "
                       "pageable factors up to %zu B, mapped factors up to %zu B on demand",
-                      Device::max_bytes() + Device::overhead(), Device::overhead(), kHostBytes, Device::kRoutedBytes);
+                      device_.capacity_ + Device::overhead(), Device::overhead(), kHostBytes, Device::kRoutedBytes);
     return true;
 }
 
@@ -59,8 +64,17 @@ bool Bank::load(std::uint64_t generation, const std::string& dir, std::string& e
         if (!load_peft(dir, adapter, err, (std::size_t) limit)) return false;
         ordinary = Device::bytes(adapter);
         routed = Device::routed_bytes(adapter);
-        if (ordinary > Device::max_bytes() || ordinary + routed == 0 || ordinary + routed > limit) {
-            err = "LoRA exceeds the ordinary VRAM or total host factor budget";
+        if (ordinary > device_.capacity_) {
+            err = "LoRA ordinary factors need " + std::to_string(ordinary) + " bytes; reserved " +
+                  std::to_string(device_.capacity_) + " bytes";
+            if (ordinary <= Device::max_bytes())
+                err += "; restart with --lora-vram-mib " + std::to_string((ordinary + (1u << 20) - 1) >> 20) + " or more";
+            else
+                err += "; exceeds the maximum of " + std::to_string(Device::max_bytes()) + " bytes";
+            return false;
+        }
+        if (ordinary + routed == 0 || ordinary + routed > limit) {
+            err = "LoRA exceeds the total host factor budget";
             return false;
         }
         if (routed > Device::kRoutedBytes) {
