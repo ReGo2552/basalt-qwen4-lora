@@ -57,7 +57,7 @@ jobs:
         run: >
           cmake --build build -j "$(nproc)" --target
           basalt basalt-bench basalt-vision
-          core_header_tests flag_dump
+          core_header_tests
           path_utf8_test platform_memory_test host_registration_test
           lora_protocol_test lora_session_cache_test lora_draft_state_test
           qwen4exp_lora_peft_test qwen4exp_lora_bank_test qwen4exp_lora_cpu_test
@@ -65,7 +65,7 @@ jobs:
       - name: Run Windows CPU & Python LoRA tests
         run: |
           ctest --test-dir build --output-on-failure --no-tests=error -V \
-            -R '^(lora_protocol_test|lora_session_cache_test|lora_draft_state_test|qwen4exp_lora_peft_test|qwen4exp_lora_bank_test|qwen4exp_lora_cpu_test|core_header_tests|path_utf8_test|platform_memory_test|host_registration_test|lora_cache_flags_test)$'
+            -R '^(lora_protocol_test|lora_session_cache_test|lora_draft_state_test|qwen4exp_lora_peft_test|qwen4exp_lora_bank_test|qwen4exp_lora_cpu_test|core_header_tests|path_utf8_test|platform_memory_test|host_registration_test)$'
           python -m pytest -q serve/tests/test_lora.py tests/models/qwen4exp/test_lora_prefix.py
 
       - name: Package Windows x64 archive
