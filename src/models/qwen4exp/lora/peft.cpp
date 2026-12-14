@@ -1,4 +1,4 @@
-// QSA LoRA import. Validate the entire manifest before allocating or decoding the first matrix.
+// Qwen4-35B-A3B LoRA import. Validate the entire manifest before allocating or decoding the first matrix.
 #include "basalt/models/qwen4exp/lora/peft.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -102,40 +102,110 @@ int64_t number(const Json& j) {
     return n;
 }
 
-int qsa_layer(int64_t n) {
-    require(n >= 0 && n < 40 && n % 4 == 3, "expected a Qwen4-35B-A3B QSA layer (3, 7, ..., 39)");
+using Key = std::pair<int, Target>;
+
+struct Module {
+    Target target;
+    View name;
+    int in, out;
+};
+
+constexpr Module modules[] = {
+    {Target::Q, "self_attn.q_proj", kA3b.embd, 2 * kA3b.value()},
+    {Target::K, "self_attn.k_proj", kA3b.embd, 2 * 256},
+    {Target::V, "self_attn.v_proj", kA3b.embd, 2 * 256},
+    {Target::O, "self_attn.o_proj", kA3b.value(), kA3b.embd},
+    {Target::GdnOut, "linear_attn.out_proj", kA3b.value(), kA3b.embd},
+    {Target::SharedDown, "mlp.shared_expert.down_proj", kA3b.ff, kA3b.embd},
+};
+
+bool strip(View& s, View token) {
+    if (!s.starts_with(token)) return false;
+    s.remove_prefix(token.size());
+    return true;
+}
+
+bool text_layers(View& s) {
+    auto part = s;
+    strip(part, "base_model.model.");
+    strip(part, "model.");
+    strip(part, "language_model.");
+    if (!strip(part, "layers.")) return false;
+    s = part;
+    return true;
+}
+
+int layer_index(int64_t n) {
+    require(n >= 0 && n < 40, "expected a Qwen4-35B-A3B text layer in [0,39]");
     return (int) n;
 }
 
-Target target(View name) {
-    if (name == "q_proj") return Target::Q;
-    if (name == "k_proj") return Target::K;
-    if (name == "v_proj") return Target::V;
-    if (name == "o_proj") return Target::O;
-    throw std::runtime_error("only self_attn q_proj, k_proj, v_proj and o_proj are supported");
+int take_layer(View& s) {
+    int layer = 0;
+    const auto result = std::from_chars(s.data(), s.data() + s.size(), layer);
+    require(result.ec == std::errc{} && s.front() != '-' &&
+            (s.front() != '0' || result.ptr == s.data() + 1), "invalid layer number");
+    s.remove_prefix((size_t) (result.ptr - s.data()));
+    require(strip(s, "."), "missing layer module");
+    return layer_index(layer);
+}
+
+bool applies(int layer, Target t) {
+    if (t == Target::SharedDown) return true;
+    return (layer % 4 == 3) == (t != Target::GdnOut);
+}
+
+// PEFT accepts a module name suffix in the config, but the tensor path is always fully qualified.
+const Module& module(View name, bool suffix) {
+    for (const auto& m : modules) {
+        if (m.name == name) return m;
+        if (suffix && !name.empty() && m.name.size() > name.size() &&
+            m.name.ends_with(name) && m.name[m.name.size() - name.size() - 1] == '.') return m;
+    }
+    throw std::runtime_error("unsupported LoRA module: " + Json::quote(std::string(name.substr(0, 100))));
 }
 
 struct Config {
     int rank;
     float scale;
-    std::set<Target> targets;
+    std::set<Target> targets;     // suffixes without an explicit layer
+    std::set<Key> exact;          // layer-qualified declarations
     std::set<int> layers;
 };
+
+void add_target(Config& c, const Json& entry) {
+    require(entry.is(Type::String), "expected a string in target_modules");
+    View name = entry.s;
+    if (text_layers(name)) {
+        const int layer = take_layer(name);
+        const auto t = module(name, false).target;
+        require(applies(layer, t) && (c.layers.empty() || c.layers.contains(layer)),
+                "module incompatible with declared layer: " + Json::quote(entry.s.substr(0, 100)));
+        require(c.exact.emplace(layer, t).second, "duplicate qualified LoRA target");
+    } else {
+        require(c.targets.insert(module(name, true).target).second, "duplicate target_modules entry");
+    }
+}
 
 Config config(const Path& dir) {
     uint64_t bytes;
     auto file = open_file(dir, "adapter_config.json", bytes);
     const auto obj = read_json(file, bytes, false);
     require(field(obj, "peft_type", Type::String).s == "LORA", "expected peft_type=LORA");
-    if (const auto* base = obj.get("base_model_name_or_path"); base && !base->is(Type::Null)) {
-        auto id = base->s;
+    {
+        auto id = field(obj, "base_model_name_or_path", Type::String).s;
         for (char& c : id) {
             if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
             if (c == '\\') c = '/';
         }
         while (!id.empty() && id.back() == '/') id.pop_back();
-        require(base->is(Type::String) && (id == "qwen4-35b-a3b" || id.ends_with("/qwen4-35b-a3b") ||
-                id.find("models--qwen--qwen4-35b-a3b/snapshots/") != std::string::npos),
+        constexpr View cache = "models--qwen--qwen4-35b-a3b/snapshots/";
+        const auto pos = id.rfind(cache);
+        const bool snapshot = pos != std::string::npos && (!pos || id[pos - 1] == '/') &&
+                id.size() == pos + cache.size() + 40 &&
+                id.find_first_not_of("0123456789abcdef", pos + cache.size()) == std::string::npos;
+        require(id.find('\0') == std::string::npos &&
+                (id == "qwen4-35b-a3b" || id.ends_with("/qwen4-35b-a3b") || snapshot),
                 "base_model_name_or_path is not Qwen4-35B-A3B");
     }
     if (const auto* b = obj.get("bias")) require(b->s == "none", "LoRA bias is unsupported");
@@ -165,54 +235,42 @@ Config config(const Path& dir) {
     c.scale = alpha / (float) rank;
     require(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() &&
             std::isfinite(c.scale) && c.scale > 0, "invalid lora_alpha");
-    for (const auto& module : field(obj, "target_modules", Type::Array).items) {
-        View name = module.s;
-        if (name.starts_with("self_attn.")) name.remove_prefix(View("self_attn.").size());
-        require(c.targets.insert(target(name)).second, "duplicate target_modules entry");
-    }
-    require(!c.targets.empty(), "empty target_modules");
     if (const auto* pattern = obj.get("layers_pattern"))
         require(pattern->is(Type::Null) || pattern->s == "layers", "unsupported layers_pattern");
     if (const auto* layers = obj.get("layers_to_transform"); layers && !layers->is(Type::Null)) {
-        if (layers->is(Type::Number)) c.layers.insert(qsa_layer(number(*layers)));
+        if (layers->is(Type::Number)) c.layers.insert(layer_index(number(*layers)));
         else {
             require(layers->is(Type::Array) && !layers->items.empty(), "invalid layers_to_transform");
             for (const auto& l : layers->items)
-                require(c.layers.insert(qsa_layer(number(l))).second, "duplicate layers_to_transform entry");
+                require(c.layers.insert(layer_index(number(l))).second, "duplicate layers_to_transform entry");
         }
+    }
+    for (const auto& entry : field(obj, "target_modules", Type::Array).items) add_target(c, entry);
+    require(!c.targets.empty() || !c.exact.empty(), "empty target_modules");
+    for (const auto& key : c.exact)
+        require(!c.targets.contains(key.second), "overlapping qualified and generic LoRA targets");
+    // A layer list restricts generic targets to compatible layers, not a Cartesian product:
+    // GDN and QSA are mutually exclusive, while every layer has a shared expert.
+    for (int l : c.layers) {
+        for (auto t : c.targets) if (applies(l, t)) c.exact.emplace(l, t);
     }
     return c;
 }
 
-bool strip(View& s, View token) {
-    if (!s.starts_with(token)) return false;
-    s.remove_prefix(token.size());
-    return true;
-}
-
-using Key = std::pair<int, Target>;
-
-Key tensor_key(View name, bool& is_a, View& prefix) {
+const Module& tensor_module(View name, int& layer, bool& is_a, View& prefix) {
     auto s = name;
-    strip(s, "base_model.model.");
-    strip(s, "model.");
-    strip(s, "language_model.");
-    require(strip(s, "layers."), "unknown tensor prefix (expected text layers)");
+    require(text_layers(s), "unknown tensor prefix (expected text layers)");
     auto root = name.substr(0, name.size() - s.size());
     require(prefix.empty() || prefix == root, "mixed tensor prefixes");
     prefix = root;
-    int layer = 0;
-    const auto result = std::from_chars(s.data(), s.data() + s.size(), layer);
-    require(result.ec == std::errc{} && s.front() != '0', "invalid tensor layer");
-    s.remove_prefix((size_t) (result.ptr - s.data()));
-    require(strip(s, ".self_attn."), "only QSA self_attn tensors are supported");
-    const auto dot = s.find('.');
-    require(dot != View::npos, "missing LoRA factor");
-    const Target t = target(s.substr(0, dot));
-    s.remove_prefix(dot);
-    is_a = s == ".lora_A.weight";
-    require(is_a || s == ".lora_B.weight", "expected lora_A.weight or lora_B.weight");
-    return {qsa_layer(layer), t};
+    layer = take_layer(s);
+    constexpr View a = ".lora_A.weight", b = ".lora_B.weight";
+    is_a = s.ends_with(a);
+    require(is_a || s.ends_with(b), "expected lora_A.weight or lora_B.weight");
+    s.remove_suffix(a.size());
+    const auto& m = module(s, false);
+    require(applies(layer, m.target), "projection does not belong to this text layer");
+    return m;
 }
 
 struct Matrix {
@@ -243,14 +301,18 @@ void read_matrix(std::ifstream& f, const Matrix& m) {
     if (m.dtype == "F32") {
         require(bool(f.read(reinterpret_cast<char*>(dst.data()), (std::streamsize) bytes)), "truncated F32 data");
     } else {
-        std::vector<uint16_t> buf(dst.size());
-        require(bool(f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) bytes)), "truncated 16-bit data");
-        std::transform(buf.begin(), buf.end(), dst.begin(), m.dtype == "F16" ? fp16_to_fp32 : bf16_to_fp32);
+        std::vector<uint16_t> buf(std::min<size_t>(dst.size(), 32768));
+        for (size_t i = 0; i < dst.size(); i += buf.size()) {
+            const size_t count = std::min(buf.size(), dst.size() - i);
+            require(bool(f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) count * 2)), "truncated 16-bit data");
+            std::transform(buf.begin(), buf.begin() + count, dst.begin() + i,
+                           m.dtype == "F16" ? fp16_to_fp32 : bf16_to_fp32);
+        }
     }
     for (float x : dst) if (!std::isfinite(x)) throw std::runtime_error("nonfinite LoRA weight");
 }
 
-Adapter weights(const Path& dir, const Config& c) {
+Adapter weights(const Path& dir, const Config& c, size_t max_bytes) {
     uint64_t bytes, n = 0;
     auto file = open_file(dir, "adapter_model.safetensors", bytes);
     require(bytes >= sizeof n && bool(file.read(reinterpret_cast<char*>(&n), sizeof n)) && n <= bytes - sizeof n,
@@ -266,33 +328,42 @@ Adapter weights(const Path& dir, const Config& c) {
             for (const auto& kv : desc.members) require(kv.second.is(Type::String), "non-string metadata");
             continue;
         }
-        bool a = false;
-        const auto key = tensor_key(name, a, prefix);
-        const auto [layer, t] = key;
-        require(c.targets.count(t) && (c.layers.empty() || c.layers.count(layer)), "tensor not declared by config");
-        auto& p = pairs[key];
-        p.layer = layer;
-        p.target = t;
-        p.rank = c.rank;
-        p.scale = c.scale;
-        p.in = t == Target::O ? kA3b.value() : kA3b.embd;
-        p.out = t == Target::Q ? 2 * kA3b.value() : t == Target::O ? kA3b.embd : 2 * 256;
         try {
+            int layer;
+            bool a;
+            const auto& mod = tensor_module(name, layer, a, prefix);
+            const auto t = mod.target;
+            const Key key{layer, t};
+            require(c.exact.contains(key) || (c.layers.empty() && c.targets.contains(t)),
+                    "tensor not declared by config");
+            auto& p = pairs[key];
+            p.layer = layer;
+            p.target = t;
+            p.rank = c.rank;
+            p.scale = c.scale;
+            p.in = mod.in;
+            p.out = mod.out;
             matrices.push_back(matrix(desc, p, a));
+            present.insert(t);
         } catch (const std::runtime_error& e) {
-            throw std::runtime_error(name + ": " + e.what());
+            throw std::runtime_error(Json::quote(name.substr(0, 160)) + ": " + e.what());
         }
-        present.insert(t);
     }
     // A single prefix, canonical decimal layer indices and unique JSON keys leave at most one A and one B per pair.
-    require(present == c.targets && matrices.size() == pairs.size() * 2 &&
-            (c.layers.empty() || pairs.size() == c.layers.size() * c.targets.size()), "missing LoRA factor or target");
+    require(matrices.size() == pairs.size() * 2, "missing LoRA factor");
+    for (Target t : c.targets) require(present.contains(t), "missing declared LoRA target");
+    for (const auto& key : c.exact)
+        require(pairs.contains(key), "missing declared projection on layer " + std::to_string(key.first));
     std::sort(matrices.begin(), matrices.end(), [](const Matrix& x, const Matrix& y) { return x.begin < y.begin; });
     int64_t end = 0;
+    uint64_t fp32_bytes = 0;
     for (const auto& m : matrices) {
         require(m.begin == end, "gap or overlap in safetensors data");
         end = m.end;
+        fp32_bytes += (uint64_t) (m.end - m.begin) * (m.dtype == "F32" ? 1 : 2);
     }
+    require(fp32_bytes <= max_bytes, "adapter needs " + std::to_string(fp32_bytes) +
+            " bytes of FP32 factors; available budget " + std::to_string(max_bytes));
     require((uint64_t) end == bytes - sizeof n - n, "truncated or trailing safetensors data");
     for (const auto& m : matrices) read_matrix(file, m);
     Adapter adapter;
@@ -303,10 +374,14 @@ Adapter weights(const Path& dir, const Config& c) {
 }  // namespace
 
 bool load_peft(const std::string& directory, Adapter& out, std::string& err) {
+    return load_peft(directory, out, err, 512u << 20);
+}
+
+bool load_peft(const std::string& directory, Adapter& out, std::string& err, std::size_t max_bytes) {
     try {
         require(!directory.empty() && directory.find('\0') == std::string::npos, "invalid adapter directory");
         const Path dir(std::u8string(directory.begin(), directory.end()));
-        out = weights(dir, config(dir));
+        out = weights(dir, config(dir), max_bytes);
         err.clear();
         return true;
     } catch (const std::exception& e) {

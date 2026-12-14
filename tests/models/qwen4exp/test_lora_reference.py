@@ -1,4 +1,4 @@
-"""Portable QSA projection checks; no CUDA, model weights, torch or network required."""
+"""Portable LoRA projection checks; no CUDA, model weights, torch or network required."""
 import json
 import tempfile
 import unittest
@@ -7,10 +7,10 @@ from pathlib import Path
 import numpy as np
 from safetensors.numpy import load_file
 
-from lora_reference import QSA, SHAPES, key, project, write_fixture
+from lora_reference import ALL_SHAPES, GDN, QSA, SHAPES, SHARED, key, pinned_adapter, project, write_fixture
 
 
-class QsaReference(unittest.TestCase):
+class LoraReference(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -46,6 +46,36 @@ class QsaReference(unittest.TestCase):
                     out = project(x[chunk], y[chunk], a, b, config["lora_alpha"])
                     np.testing.assert_allclose(result[chunk], out, rtol=1e-11, atol=1e-12)
                 np.testing.assert_array_equal(y, original)
+
+    def test_gdn_and_shared_writers(self):
+        rng = np.random.default_rng(42)
+        for module, layers in ((GDN, set(range(40)) - set(QSA)), (SHARED, set(range(40)))):
+            folder = self.root / module
+            write_fixture(folder, 43, target=module)
+            weights = load_file(folder / "adapter_model.safetensors")
+            self.assertEqual(set(weights), {key(i, module, side) for i in layers for side in "AB"})
+            n_in, n_out = ALL_SHAPES[module]
+            a, b = [weights[key(0, module, side)].astype(np.float64) for side in "AB"]
+            x = rng.normal(size=(17, n_in))
+            base = rng.normal(size=(17, n_out))
+            residual = rng.normal(size=base.shape)
+            # GDN adds before the residual. Shared down adds before the shared gate and routed sum.
+            gate = np.ones((17, 1)) if module == GDN else np.linspace(0, 1, 17)[:, None]
+            rows = [0, 3, 1024, 2047]
+            w = rng.normal(0, 0.02, (len(rows), n_in))
+            base[:, rows] = x @ w.T
+            ref = residual[:, rows] + gate * (x @ (w + 2.0 * b[rows] @ a).T)
+            for batch in (slice(None), slice(8, 9), slice(9, 17)):
+                out = residual[batch] + gate[batch] * project(x[batch], base[batch], a, b, 16)
+                np.testing.assert_allclose(out[:, rows], ref[batch], rtol=1e-11, atol=1e-12)
+
+    def test_pinned_adapter_rejects_replacement(self):
+        folder = self.root / "trial-14"
+        write_fixture(folder, 17, target=GDN)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            pinned_adapter(self.root, folder.name)
+        with self.assertRaises(FileExistsError):
+            write_fixture(folder, 11, target=SHARED)
 
     def test_switch_and_disable(self):
         x = np.ones((1, 2048))

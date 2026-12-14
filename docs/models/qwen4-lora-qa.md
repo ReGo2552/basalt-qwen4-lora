@@ -1,8 +1,8 @@
-# Runtime QSA LoRA: verification
+# Runtime Qwen4 LoRA: verification
 
 These are test instructions, not measured speed or quality results. Run from the repository root.
 Use Python 3.12+ from the [test environment](../building.md#the-servers-python-environment)
-(`uv sync --group test`, then activate `.venv`). The samples below use Linux paths.
+(`uv sync --group test`, then activate `.venv`). Examples use Linux paths except where marked.
 
 ## No model, no GPU
 
@@ -14,21 +14,23 @@ python tests/models/qwen4exp/lora_reference.py /tmp/lora-probe
 
 The first check compares the unmerged projection to selected rows of an explicit double-precision
 `W + (alpha/r) B A` using synthetic dequantized int8 rows. It checks row positions and widths,
-zero scale and non-mutation. The second runs the **actual host loader** on two seeded FP16 PEFT
-directories (rank 8, alpha 16, all four projections on all ten QSA layers). A scalar host probe and
-NumPy independently compute every output element. It also requires rejection of layer 0 (not QSA).
-The rejection line is expected. Neither check runs an inference kernel.
+zero scale and non-mutation. It includes the shared gate and residual add.
+The second runs the **actual host loader** on seeded FP16 fixtures (rank 8, alpha 16): two QSA
+adapters and isolated DeltaNet and shared down projections. A scalar probe and NumPy independently
+check layer/target/rank and compute every element of one output row per projection.
+The rejection of QSA on layer 0 is expected. Neither check runs a CUDA kernel.
 
 ## CUDA, no model
 
 ```sh
 cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
-cmake --build build --config Release --target qsa_lora_parity
-ctest --test-dir build -C Release -R '^qsa_lora_parity$' --output-on-failure
+cmake --build build --config Release --target qsa_lora_parity shared_lora_parity gdn_chunk_parity
+ctest --test-dir build -C Release -R '^(qsa_lora_parity|shared_lora_parity|gdn_lora_parity)$' --output-on-failure
 build/qsa_lora_parity --bench
 ```
 
-Check the actual result: a skipped GPU test is **not** a pass. Keep the error metrics, row and
+The targeted `gdn_lora_parity` runs `gdn_chunk_parity --lora-only`: the A3B 1- and 17-row cases
+without the large 32K stress test. Use a Blackwell GPU. A skipped GPU test is **not** a pass. Keep the error metrics, row and
 rank coverage, capture/replay switch checks and microbench output with the GPU power limit.
 
 ## Local HTTP check with a real pack
@@ -77,6 +79,47 @@ then submits competing stock and B requests. They may queue: this tests isolatio
 inference. It also checks invalid and duplicate loads, unknown IDs, zero cached prompt tokens even on
 repeat requests, a fresh generation after replacing A's files with B, and stock after all unloads.
 If a stream ends before the busy check, increase `--tokens` or use a longer-answer `--prompt FILE`.
+
+## Trained adapter on RTX 5060 8 GiB
+
+Start with [ARA trial-14](https://huggingface.co/rockerBOO/Qwen4-35B-A3B-heretic-ara-lora/tree/66775e2a78b790da56612f521cb99fef810e4a66/trial-14)
+from the first release, not a similarly named directory under `v2/`. Put its unmodified
+`adapter_config.json` and `adapter_model.safetensors` in `$QA/trial-14/`, not the GGUF.
+The two tests below verify both files by SHA-256. No download is performed by either test.
+
+Without a GPU or a pack, reuse the compiled probe above:
+
+```sh
+python tests/models/qwen4exp/lora_reference.py /tmp/lora-probe --root "$QA" --pinned trial-14
+```
+
+Expect rank 50, alpha 50 and 80 projections: 30 `linear_attn.out_proj`, 10 `self_attn.o_proj`
+and 40 `mlp.shared_expert.down_proj`. A successful import alone does not establish inference.
+
+**Windows PowerShell** after the [build](../../README.md#verify-on-windows--rtx-5060):
+first run `uv sync --group test`; in both terminals set `$Pack` and `$QA` to absolute paths. Start this server in one:
+
+```powershell
+.\bin\basalt.exe serve $Pack --host 127.0.0.1 --port 8080 --max-running 1 --max-context 8192 --kv nvfp4 --ple-io ram --spec 0 --reproducible --diag-fixed-experts --lora-root $QA
+```
+
+In the second terminal from the same directory:
+
+```powershell
+.\.venv\Scripts\python.exe tests/models/qwen4exp/check_lora_http.py --root $QA --pack $Pack --pinned trial-14 --draft off > trial-14-direct.json
+```
+
+This checks base → trained adapter → DeltaNet-only → base → shared-only → base → trained
+adapter → unload → base, with one greedy prompt. Each isolated adapter is synthetic, so a change
+from the already supported QSA path cannot mask an inactive writer. Each case must have distinct
+first and later answer-token logprob fingerprints. Keep the report and server log. If differences
+are below the logprob resolution, repeat with a different neutral `--prompt FILE` and investigate;
+the HTTP probe cannot prove where a delta was applied. Use the parity tests for that.
+
+Only after direct decoding, restart once per supported drafter as in step 3 above and rerun the
+same pinned command with `--draft on --against trial-14-direct.json`, redirecting to a **different**
+file. Compare greedy token hashes per case, and record `draft_n_accepted / draft_n` separately.
+A changed acceptance rate is not a token mismatch.
 
 ## B5-style memory and speed checks
 

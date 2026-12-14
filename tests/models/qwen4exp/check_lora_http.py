@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from lora_reference import write_fixture
+from lora_reference import GDN, PINNED, SHARED, pinned_adapter, write_fixture
 
 
 CHAT = "chat/completions"
@@ -196,6 +196,34 @@ def exercise(c, root, sample=False):
     return {"base": base, "a": left, "b": right}
 
 
+def exercise_pinned(c, root, name):
+    """Isolate each new projection so a functioning QSA o_proj cannot hide a missing delta."""
+    adapter = pinned_adapter(root, name)
+    check(not c.registry(), "test server already has adapters")
+    cases = {"base": c.run()}
+    with ExitStack() as stack:
+        def load(label):
+            generation = c.control("load", label)
+            stack.callback(c.control, "unload", label)
+            return generation
+
+        generation = load(adapter.name)
+        cases[name] = c.run(lora=name)
+        for label, seed, target in (("gdn", 43, GDN), ("shared", 53, SHARED)):
+            folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root, prefix="qa_")))
+            write_fixture(folder, seed, target=target)
+            check(load(folder.name) != generation, "generation reused")
+            cases[label] = c.run(lora=folder.name)
+            same(c.run(), cases["base"], f"base after {label}")
+        same(c.run(lora=name), cases[name], "trained adapter after synthetic adapters")
+    check(not c.registry(), "adapter left registered")
+    same(c.run(), cases["base"], "base after unload")
+    pinned_adapter(root, name)
+    for field in ("first", "later"):
+        check(len({ref[field] for ref in cases.values()}) == len(cases), f"indistinct {field} distributions")
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, help="same trusted directory as --lora-root")
@@ -206,6 +234,7 @@ def main():
     parser.add_argument("--against", type=Path, help="compare greedy token hashes against earlier JSON")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stock-only", action="store_true", help="one reference request, no adapter API")
+    mode.add_argument("--pinned", choices=PINNED, help="check a SHA-pinned adapter and isolated residual writers")
     mode.add_argument("--sample", choices=("base", "a"), help="one request, no logprobs or pack hashing")
     parser.add_argument("--tokens", type=int, default=96)
     parser.add_argument("--prompt", type=Path, help="UTF-8 prompt instead of the deterministic sequence")
@@ -226,7 +255,10 @@ def main():
         return
     before = pack_hash(args.pack)
     try:
-        cases = {"base": c.run()} if args.stock_only else exercise(c, args.root)
+        if args.pinned:
+            cases = exercise_pinned(c, args.root, args.pinned)
+        else:
+            cases = {"base": c.run()} if args.stock_only else exercise(c, args.root)
     finally:
         check(pack_hash(args.pack) == before, "pack SHA-256 changed")
     request_hash = digest({k: v for k, v in c.body.items() if k != "model"})
@@ -234,6 +266,8 @@ def main():
         ref = json.loads(args.against.read_bytes())
         check(ref["request_sha256"] == request_hash and "base" in ref["cases"], "not the same reference input")
         check(ref["pack_sha256"] == before, "not the same pack")
+        check(set(ref["cases"]) == {"base"} or ref["cases"].keys() == cases.keys(),
+              "not the same set of adapters")
         for label, old in ref["cases"].items():
             check(cases[label]["tokens"] == old["tokens"], f"{label} greedy tokens differ from reference")
     print(json.dumps({"pack_sha256": before, "request_sha256": request_hash, "cases": cases}, indent=2))

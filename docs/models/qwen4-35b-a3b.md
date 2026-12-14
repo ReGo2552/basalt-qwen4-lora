@@ -205,13 +205,21 @@ The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, n
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
 
-## Runtime LoRA (QSA projections)
+## Runtime LoRA (QSA, DeltaNet and shared expert)
 
-For text requests on a single GPU, `basalt serve` can apply ordinary PEFT LoRA to this model's full-attention
-QSA `q_proj`, `k_proj`, `v_proj` and `o_proj` without modifying the model pack or its quantized weights.
-Use `--max-running 1`; requests can queue but cannot run in parallel on this worker. GDN, experts, indexer,
-vision and `lm_head` adapter targets are not supported. Rank 1–128 is supported, using a single rank and scale
-per adapter; rsLoRA, DoRA and adapter bias are not supported. An adapter with an unsupported target is refused in full.
+For text requests on a single GPU, `basalt serve` can apply separate PEFT LoRA factors without
+modifying the model pack or its quantized weights. Supported modules are the QSA projections
+`self_attn.q_proj`, `self_attn.k_proj`, `self_attn.v_proj` and `self_attn.o_proj`, the DeltaNet output
+`linear_attn.out_proj` and the shared expert's `mlp.shared_expert.down_proj`. The latter is applied
+before the shared expert's scalar gate. No routed `mlp.experts.down_proj`, indexer, vision, `lm_head`,
+DoRA, rsLoRA or adapter bias is accepted. An unsupported target rejects the whole adapter.
+
+Use `--max-running 1`; requests can queue but cannot run in parallel on this worker. The loader
+requires `base_model_name_or_path` identifying Qwen4-35B-A3B, one rank (1–128) and one scale per
+adapter. F16, BF16 and F32 factors are expanded to FP32. Every adapter must fit in the shared
+105 MiB device factor buffer. The host registry holds up to eight generations and 512 MiB of
+factors in total. The pinned [ARA trial-14 example](qwen4-lora-qa.md#trained-adapter-on-rtx-5060-8-gib)
+uses 69,632,000 bytes for 80 FP32 projection pairs.
 
 Put trusted adapters in named subdirectories under one absolute directory. Each requires `adapter_config.json`
 and `adapter_model.safetensors`. For example, with `/models/adapters/pi` already populated:

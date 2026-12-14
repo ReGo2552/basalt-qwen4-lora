@@ -1,4 +1,4 @@
-// QSA LoRA parity on synthetic rows. Run with --bench to time the two kernels in a replayed graph.
+// QSA, GDN and shared-expert LoRA parity on synthetic rows. Run with --bench to time the two kernels in a replayed graph.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -63,10 +63,12 @@ void run(Device& d, int layer, Target target, int in, int out, int rows, int ran
     ck(cudaMemcpyAsync(dx, x.data(), x.size() * sizeof(X), cudaMemcpyHostToDevice, cs));
     require(d.bind(nullptr, err), err);
 
+    require(!d.may_add(layer, target, cs), "unexpected active slot on base");
     // Capture on the base, before the first adapter exists. A, B and base must use this very same executable.
     cudaGraph_t graph{};
     cudaGraphExec_t exec{};
     ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
+    require(d.may_add(layer, target, cs), "base capture would prune adapter input");
     require(d.add(layer, target, dx, dy, rows, cs, err), err);
     ck(cudaStreamEndCapture(cs, &graph));
     ck(cudaGraphInstantiateWithFlags(&exec, graph, 0));
@@ -104,6 +106,7 @@ void run(Device& d, int layer, Target target, int in, int out, int rows, int ran
         for (auto& f : p.a) f = random(rng) * 0.04f;
         for (auto& f : p.b) f = random(rng) * 0.04f;
         require(d.bind(&adapter, err), err);
+        require(d.may_add(layer, target, cs), "missing active slot");
         replay();
         require(std::memcmp(base.data(), got.data(), ybytes) != 0, "active projection left output unchanged");
 
@@ -135,7 +138,7 @@ void run(Device& d, int layer, Target target, int in, int out, int rows, int ran
         ck(cudaStreamSynchronize(cs));
         require(!std::memcmp(solo.data(), got.data() + offset, out * sizeof(Y)), "row depends on window or position");
         std::printf("layer=%d %c %d->%d T=%d rank=%d max_abs=%.6g max_rel=%.6g",
-                    layer, "QKVO"[(int) target], (int) sizeof(X) * 8, (int) sizeof(Y) * 8, rows, p.rank, max_abs, max_rel);
+                    layer, "QKVOGS"[(int) target], (int) sizeof(X) * 8, (int) sizeof(Y) * 8, rows, p.rank, max_abs, max_rel);
         if (bench) {
             cudaEvent_t a{}, b{};
             ck(cudaEventCreate(&a));
@@ -159,8 +162,11 @@ void run(Device& d, int layer, Target target, int in, int out, int rows, int ran
         invalid = adapter;
         invalid.projections.front() = p;
         require(!d.bind(&invalid, err), "accepted duplicate target");
-        p.layer = layer == 3 ? 7 : 3;
+        p.layer = target == Target::SharedDown ? 40 : target == Target::GdnOut ? 3 : 0;
+        require(!d.bind(&adapter, err), "accepted projection on incompatible layer");
+        p.layer = target == Target::GdnOut ? (layer == 0 ? 1 : 0) : (layer == 3 ? 7 : 3);
         require(d.bind(&adapter, err), err);
+        require(!d.may_add(layer, target, cs), "delta attached to another layer");
         replay();
         require(!std::memcmp(base.data(), got.data(), ybytes), "delta leaked to another layer");
     }
@@ -189,6 +195,12 @@ int main(int argc, char** argv) {
     g.n_head = 16;
     g.hc_lr = 256;
     g.n_expert = 256;
+    g.n_expert_used = 8;
+    g.n_ff = 512;
+    g.ssm_state_size = 128;
+    g.ssm_v_heads = 32;
+    g.ssm_conv_channels = 8192;
+    g.ssm_value_dim = 4096;
     Device d;
     std::string err;
     require(d.init(g, err, 8 << 20), err);
@@ -204,5 +216,11 @@ int main(int argc, char** argv) {
     run<uint16_t, uint16_t>(d, 35, Target::K, 2048, 512, 17, 7, bench);
     run<uint16_t, uint16_t>(d, 39, Target::V, 2048, 512, 11, 33, bench);
     run<uint16_t, uint16_t>(d, 3, Target::O, 4096, 2048, 33, 16, bench);
+    run<float, float>(d, 0, Target::GdnOut, 4096, 2048, 1, 128, bench);
+    run<float, float>(d, 38, Target::GdnOut, 4096, 2048, 8, 2, bench);
+    run<uint16_t, uint16_t>(d, 17, Target::GdnOut, 4096, 2048, 257, 50, bench);
+    run<float, float>(d, 39, Target::SharedDown, 512, 2048, 1, 128, bench);
+    run<float, float>(d, 0, Target::SharedDown, 512, 2048, 8, 2, bench);
+    run<uint16_t, uint16_t>(d, 23, Target::SharedDown, 512, 2048, 257, 50, bench);
     return 0;
 }

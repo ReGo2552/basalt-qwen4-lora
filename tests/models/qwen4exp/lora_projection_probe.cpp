@@ -7,6 +7,18 @@
 
 using namespace basalt::models::qwen4exp::lora;
 
+const char* name(Target target) {
+    switch (target) {
+        case Target::Q: return "q_proj";
+        case Target::K: return "k_proj";
+        case Target::V: return "v_proj";
+        case Target::O: return "o_proj";
+        case Target::GdnOut: return "linear_attn.out_proj";
+        case Target::SharedDown: return "mlp.shared_expert.down_proj";
+    }
+    return "unknown";
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) return 2;
     Adapter adapter;
@@ -17,6 +29,7 @@ int main(int argc, char** argv) {
     }
     std::ofstream out(argv[2], std::ios::binary);
     for (const auto& p : adapter.projections) {
+        std::printf("%d %s %d\n", p.layer, name(p.target), p.rank);
         std::vector<double> y(p.out, 0.125);
         for (int r = 0; r < p.rank; ++r) {
             double t = 0;

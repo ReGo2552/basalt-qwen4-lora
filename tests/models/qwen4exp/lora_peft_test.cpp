@@ -8,6 +8,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 using namespace basalt::models::qwen4exp::lora;
 namespace fs = std::filesystem;
@@ -61,6 +62,21 @@ struct Fixture {
         put(8194, 0xc000);     // BF16 -2
         put(10238, 0x3f00);    // BF16 0.5
     }
+    explicit Fixture(std::string cfg) : json(std::move(cfg)), manifest("{}"), data() {}
+    size_t tensor(const std::string& path, char side, int rows, int cols, float first) {
+        const auto begin = data.size();
+        data.resize(begin + (size_t) rows * cols * sizeof(float));
+        put_float(begin, first);
+        manifest.pop_back();
+        if (begin) manifest += ',';
+        manifest += "\"" + path + ".lora_" + side + ".weight\":{\"dtype\":\"F32\",\"shape\":[" +
+                    std::to_string(rows) + "," + std::to_string(cols) + "],\"data_offsets\":[" +
+                    std::to_string(begin) + "," + std::to_string(data.size()) + "]}}";
+        return begin;
+    }
+    void put_float(size_t offset, float value) {
+        data.replace(offset, sizeof(float), reinterpret_cast<const char*>(&value), sizeof(float));
+    }
     void put(size_t offset, uint16_t value) {
         data.replace(offset, 2, reinterpret_cast<const char*>(&value), 2);
     }
@@ -106,6 +122,8 @@ void test() {
     };
     bad_config("LORA", "ADALORA");
     bad_config("Qwen4-35B-A3B", "Qwen3.5-35B-A3B");
+    bad_config("base_model_name_or_path", "absent_base");
+    bad_config("Qwen/Qwen4-35B-A3B", "notmodels--qwen--qwen4-35b-a3b/snapshots/not-the-base");
     bad_config("none", "all");
     bad_config("k_proj", "v_proj");
     bad_config("k_proj", "down_proj");
@@ -166,27 +184,15 @@ void test() {
     bad.manifest = std::string(256 * 1024 + 1, ' ');
     reject(bad, "oversize header");
 
-    Fixture full;
-    full.json = change(config, R"(["k_proj"])", R"(["o_proj","v_proj","k_proj","q_proj"],"layers_to_transform":[3,39])");
-    full.manifest = "{";
-    full.data.clear();
+    Fixture full(change(config, R"(["k_proj"])", R"(["o_proj","v_proj","k_proj","q_proj"],"layers_to_transform":[3,39])"));
     for (int layer : {39, 3}) {
         for (char t : {'o', 'v', 'k', 'q'}) {
             const int in = t == 'o' ? 4096 : 2048, width = t == 'q' ? 8192 : t == 'o' ? 2048 : 512;
-            for (char factor : {'B', 'A'}) {
-                const int rows = factor == 'A' ? 2 : width, cols = factor == 'A' ? in : 2;
-                const auto begin = full.data.size();
-                full.data.resize(begin + (size_t) rows * cols * 4);
-                const float val = (float) layer;
-                full.data.replace(begin, 4, reinterpret_cast<const char*>(&val), 4);
-                if (begin) full.manifest += ',';
-                full.manifest += "\"model.layers." + std::to_string(layer) + ".self_attn." + t + "_proj.lora_" + factor +
-                    ".weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(rows) + "," + std::to_string(cols) +
-                    "],\"data_offsets\":[" + std::to_string(begin) + "," + std::to_string(full.data.size()) + "]}";
-            }
+            const auto path = "model.layers." + std::to_string(layer) + ".self_attn." + t + "_proj";
+            full.tensor(path, 'B', width, 2, (float) layer);
+            full.tensor(path, 'A', 2, in, (float) layer);
         }
     }
-    full.manifest += '}';
     full.save(dir);
     if (!load_peft(dir.name(), out, err)) throw std::runtime_error(err);
     check(out.projections.size() == 8, "missing projection");
@@ -195,7 +201,60 @@ void test() {
         check(z.layer == (i < 4 ? 3 : 39) && z.target == Target(i % 4) && z.a.front() == (float) z.layer &&
               z.b.front() == (float) z.layer, "F32 order/content mismatch");
     }
-    std::printf("ok: FP16/BF16/F32, Q/K/V/O, %d invalid fixtures rejected atomically\n", rejected);
+    // ARA-style short names. The same hidden width is produced by different projections.
+    Fixture residual(change(config, R"(["k_proj"])",
+                            R"(["out_proj","down_proj","o_proj"],"layers_to_transform":[0,3])"));
+    auto pair = [&](const std::string& path, int width) {
+        const std::string stem = "base_model.model.model.language_model.layers." + path;
+        residual.tensor(stem, 'A', 2, width, 1.25f);
+        residual.tensor(stem, 'B', 2048, 2, -3.0f);
+    };
+    pair("0.linear_attn.out_proj", 4096);
+    pair("0.mlp.shared_expert.down_proj", 512);
+    pair("3.self_attn.o_proj", 4096);
+    pair("3.mlp.shared_expert.down_proj", 512);
+    residual.save(dir);
+    if (!load_peft(dir.name(), out, err, residual.data.size())) throw std::runtime_error(err);
+    check(out.projections.size() == 4 && out.projections[0].target == Target::GdnOut &&
+          out.projections[0].layer == 0 && out.projections[0].in == 4096 &&
+          out.projections[1].target == Target::SharedDown && out.projections[1].in == 512 &&
+          out.projections[2].target == Target::O && out.projections[3].target == Target::SharedDown,
+          "QSA, GDN and shared targets on mixed layer types");
+    for (const auto& z : out.projections)
+        check(z.out == 2048 && z.scale == 2.5f && z.a[0] == 1.25f && z.b[0] == -3.0f, "residual factor values");
+    const auto* active = out.projections.front().a.data();
+    check(!load_peft(dir.name(), out, err, residual.data.size() - 1) &&
+          err.find("budget") != std::string::npos && out.projections.front().a.data() == active,
+          "FP32 host limit or failed load not atomic");
+
+    residual.json = change(config, R"(["k_proj"])",
+        R"(["model.language_model.layers.0.linear_attn.out_proj","model.language_model.layers.3.self_attn.o_proj",)"
+        R"("model.language_model.layers.0.mlp.shared_expert.down_proj","model.language_model.layers.3.mlp.shared_expert.down_proj"])");
+    residual.save(dir);
+    if (!load_peft(dir.name(), out, err)) throw std::runtime_error(err);
+    auto invalid = [&](const Fixture& f, const std::string& reason) {
+        const auto* before = out.projections.front().a.data();
+        f.save(dir);
+        check(!load_peft(dir.name(), out, err) && !err.empty(), "accepted invalid adapter: " + reason);
+        check(out.projections.front().a.data() == before, "failed residual load replaced previous factors");
+        ++rejected;
+    };
+    for (const char* path : {"0.mlp.experts.down_proj", "0.mlp.shared_expert.gate_proj", "00.mlp.shared_expert.down_proj",
+                             "40.mlp.shared_expert.down_proj", "1.mlp.shared_expert.down_proj"}) {
+        Fixture f = residual;
+        f.json = change(f.json, "0.mlp.shared_expert.down_proj", path);
+        invalid(f, path);
+    }
+    for (const char* path : {"3.linear_attn.out_proj", "0.self_attn.o_proj", "0.linear_attn.o_proj",
+                             "0.mlp.experts.down_proj", "0.mlp.shared_expert.down_proj", "-0.linear_attn.out_proj"}) {
+        Fixture f = residual;
+        f.manifest = change(f.manifest, "0.linear_attn.out_proj", path);
+        invalid(f, path);
+    }
+    Fixture missing = residual;
+    missing.json = change(missing.json, R"(["model.)", R"(["model.language_model.layers.1.linear_attn.out_proj","model.)");
+    invalid(missing, "missing layer-qualified pair");
+    std::printf("ok: FP16/BF16/F32, Q/K/V/O, GDN, shared, %d invalid fixtures rejected atomically\n", rejected);
 }
 
 }  // namespace

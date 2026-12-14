@@ -1,12 +1,13 @@
 // Qwen4-35B-A3B: a validated PEFT adapter, separate from the model's weights.
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
 namespace basalt::models::qwen4exp::lora {
 
-enum class Target { Q, K, V, O };
+enum class Target { Q, K, V, O, GdnOut, SharedDown };
 
 struct Projection {
     int layer = 0;      ///< zero-based model layer, not the QSA ordinal
@@ -22,5 +23,7 @@ struct Adapter {
 
 /// Reads adapter_config.json and adapter_model.safetensors only. On failure out is unchanged.
 bool load_peft(const std::string& directory, Adapter& out, std::string& err);
+/// The host budget counts decoded FP32 factors, checked before allocating any of them.
+bool load_peft(const std::string& directory, Adapter& out, std::string& err, std::size_t max_bytes);
 
 }  // namespace basalt::models::qwen4exp::lora
