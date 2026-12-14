@@ -263,7 +263,7 @@ bool Device::bind(const Adapter* adapter, std::string& err) {
                 float* a = mapped_host_ + offset;
                 float* b = a + p.a.size();
                 std::memcpy(a, p.a.data(), p.a.size() * sizeof(float));
-                std::memcpy(b, p.b.data(), p.b.size() * sizeof(float));
+                transpose_routed_b(p.b.data(), b, p.rank, RoutedTable::experts);
                 host.slots[p.layer] = {a, b, p.scale, p.rank};
                 table.routed[p.layer] = {mapped_device_ + offset, mapped_device_ + offset + p.a.size(), p.scale, p.rank};
                 offset += p.a.size() + p.b.size();

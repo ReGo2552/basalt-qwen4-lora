@@ -194,8 +194,9 @@ public:
     virtual bool unload_lora(uint64_t, std::string&) { return false; }
     virtual bool set_lora(uint64_t, std::string&) { return false; }
     /// After live/parked/checkpoint selection (or a cold reset), before reading any prompt rows.
-    /// The bound generation owns the target prefix; speculative state must not be assumed to match.
-    virtual void begin_lora_draft(int64_t /*resume*/) {}
+    /// The bound generation owns the target prefix; speculative state must not be assumed to match
+    /// unless `keep_live` confirms an uninterrupted live continuation of the same generation.
+    virtual void begin_lora_draft(int64_t /*resume*/, bool /*keep_live*/ = false) {}
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute

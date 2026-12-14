@@ -33,7 +33,11 @@ struct TestSession final : ModelSession {
     int64_t first = -1, held = 0;
 
     int64_t draft_from = -1;
-    void begin_lora_draft(int64_t resume) override { draft_from = resume; }
+    bool draft_keep_live = false;
+    void begin_lora_draft(int64_t resume, bool keep_live = false) override {
+        draft_from = resume;
+        draft_keep_live = keep_live;
+    }
     bool supports_lora() const override { return true; }
     bool unload_lora(uint64_t generation, std::string&) override { return registered.erase(generation) != 0; }
     bool set_lora(uint64_t generation, std::string&) override {
@@ -89,6 +93,7 @@ void run(bool lora, int cache) {
     // and that its final state equals a full cold read of the same tokens.
     const auto gen = [&](uint64_t id, int n, int expect) {
         sess.first = sess.draft_from = -1;
+        sess.draft_keep_live = false;
         std::string line = "GEN 1 ";
         if (id) line += "lora=" + std::to_string(id) + " ";
         uint64_t sum = id;
@@ -100,6 +105,7 @@ void run(bool lora, int cache) {
         command(std::move(line));
         require(sess.first == expect && rt.pp_from == expect, "unexpected prefill position");
         require(sess.draft_from == (lora ? expect : -1), "draft reset must match the LoRA resume only");
+        require(sess.draft_keep_live == (lora && expect > 0), "keep_live must hold only on same-generation live reuse");
         require(sess.checksum == sum && sess.held == n, "cold reference mismatch");
     };
     gen(0, 32, 0);

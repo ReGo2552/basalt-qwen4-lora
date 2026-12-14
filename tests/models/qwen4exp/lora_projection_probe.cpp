@@ -28,8 +28,10 @@ bool routed(const Projection& p, std::ofstream& out) {
     constexpr int E = RoutedTable::experts;
     if (p.layer < 0 || p.layer >= RoutedTable::layers || p.in != 512 || p.out != 2048 || p.rank < 1 ||
         p.a.size() != (size_t) E * p.rank * p.in || p.b.size() != (size_t) E * p.rank * p.out) return false;
+    std::vector<float> b_t(p.b.size());
+    transpose_routed_b(p.b.data(), b_t.data(), p.rank, E);
     RoutedTable table{};
-    table.slots[p.layer] = {p.a.data(), p.b.data(), p.scale, p.rank};
+    table.slots[p.layer] = {p.a.data(), b_t.data(), p.scale, p.rank};
     std::vector<float> x(p.in), z(p.rank), y(p.out);
     for (int row = 0; row < E; ++row) {
         const auto d = table.expert(p.layer, (73 * row + 255) % E);

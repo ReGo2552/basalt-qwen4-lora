@@ -62,13 +62,14 @@ void run(ggml_type type) {
         std::memcpy(src.data.data() + f.bytes - f.tail, tail, sizeof tail);
     }
 
-    std::vector<float> x(H * T), a(E * R * F), b(E * H * R);
+    std::vector<float> x(H * T), a(E * R * F), b(E * H * R), b_t(E * R * H);
     for (float& v : x) v = random(rng);
     for (float& v : a) v = 0.05f * random(rng);
     for (float& v : b) v = 0.25f * random(rng);
+    basalt::models::qwen4exp::lora::transpose_routed_b(b.data(), b_t.data(), R, E);
     RoutedTable table;
     constexpr float scale = 1.375f;
-    table.slots[1] = {a.data(), b.data(), scale, R};
+    table.slots[1] = {a.data(), b_t.data(), scale, R};
     require(table.expert(0, 0).rank == 0 && table.expert(1, E).rank == 0 && table.expert(-1, 0).rank == 0,
             "inactive or invalid row is live");
 

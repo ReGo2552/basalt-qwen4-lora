@@ -40,7 +40,7 @@ __device__ __forceinline__ void add_row(const RoutedSlot& slot, int expert, cons
     const float* b = slot.b + (size_t) expert * rank * kOut;
     for (int j = tid; j < kOut; j += kThreads) {
         float sum = 0;
-        for (int r = 0; r < rank; ++r) sum = fmaf(b[j * rank + r], z[r], sum);
+        for (int r = 0; r < rank; ++r) sum = fmaf(b[(size_t) r * kOut + j], z[r], sum);
         const float result = fmaf(slot.scale, sum, read(y[j]));
         if constexpr (std::is_same_v<Y, float>) y[j] = result;
         else y[j] = __float2bfloat16_rn(result);

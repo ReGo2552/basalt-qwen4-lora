@@ -465,6 +465,7 @@ Flow Request::restore() {
             runtime_.conversations->recycle_slot(std::move(*incoming),
                 runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size())));
     }
+    const bool restored_incoming = incoming.has_value();
     if (incoming) {
         drop_incoming();   // its running state and checkpoints are in the session now
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
@@ -511,7 +512,8 @@ Flow Request::restore() {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
-    draft_begin();
+    const bool keep_live_draft = same_generation && !restored_incoming && slot_source < 0 && from_live && resume > 0;
+    draft_begin(keep_live_draft);
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);
