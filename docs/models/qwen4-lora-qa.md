@@ -15,9 +15,10 @@ python tests/models/qwen4exp/lora_reference.py /tmp/lora-probe
 The first check compares the unmerged projection to selected rows of an explicit double-precision
 `W + (alpha/r) B A` using synthetic dequantized int8 rows. It checks row positions and widths,
 zero scale and non-mutation. It includes the shared gate and residual add.
-The second runs the **actual host loader** on seeded FP16 fixtures (rank 8, alpha 16): two QSA
-adapters and isolated DeltaNet and shared down projections. A scalar probe and NumPy independently
-check layer/target/rank and compute every element of one output row per projection.
+The second runs the **actual host loader** on seeded FP16 fixtures: two QSA adapters, isolated
+DeltaNet and shared down projections (rank 8, alpha 16), and routed down alone (rank 2, alpha 4).
+A scalar probe and NumPy check layer/target/rank and every element of one ordinary output row per
+projection. The routed probe uses Basalt's CPU routines for all 256 expert IDs per targeted layer.
 The rejection of QSA on layer 0 is expected. Neither check runs a CUDA kernel.
 
 ## CUDA, no model
@@ -120,6 +121,50 @@ Only after direct decoding, restart once per supported drafter as in step 3 abov
 same pinned command with `--draft on --against trial-14-direct.json`, redirecting to a **different**
 file. Compare greedy token hashes per case, and record `draft_n_accepted / draft_n` separately.
 A changed acceptance rate is not a token mismatch.
+
+## Routed expert checks
+
+Put the two files from each pinned revision in its own direct child directory under `$QA`:
+
+| Local name | PEFT revision | Ordinary + routed targets |
+| --- | --- | --- |
+| `OpenUncensored` | [FP32, 9ee1c4d](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA/tree/9ee1c4d4a1857b24a48693361224671d3b54e30c) | 52 + 26 |
+| `nchapman` | [BF16, 42da444](https://huggingface.co/nchapman/Qwen4-35B-A3B-Heretic-LoRA/tree/42da444aaa30ef26484db17e8960667bc9067ecc) | 62 + 31 |
+
+Both have rank 2 per expert and scale 1. The oracle reads the on-disk A as `[expert,rank,in]`
+and B as `[out,rank,expert]`, following [PEFT 0.22 ParamWrapper](https://github.com/huggingface/peft/blob/v0.22.0/src/peft/tuners/lora/layer.py#L2447-L2481).
+It compares all logical IDs in permuted order using FP64 against the imported FP32 factors,
+the production host lookup and CPU low-rank operation, before routing weights. The allowed
+absolute error is `2e-6 + 1e-5 * abs(reference)`; relative errors can be large near zero.
+The Python unit test separately checks a weighted two-token mix with repeated IDs.
+
+```sh
+python tests/models/qwen4exp/lora_reference.py /tmp/lora-probe --root "$QA" --pinned OpenUncensored
+python tests/models/qwen4exp/lora_reference.py /tmp/lora-probe --root "$QA" --pinned nchapman
+cmake --build build --config Release --target qwen4exp_lora_peft_test qwen4exp_lora_bank_test qwen4exp_lora_cpu_test routed_lora_parity
+ctest --test-dir build -C Release -R '^(qwen4exp_lora_(peft|bank|cpu)_test|routed_lora_plan_test|routed_lora_parity)$' --output-on-failure
+build/qwen4exp_lora_peft_test "$QA/trial-14" "$QA/OpenUncensored" "$QA/nchapman"
+build/qwen4exp_lora_bank_test "$QA/trial-14" "$QA/OpenUncensored" "$QA/nchapman"
+```
+
+- **Admission and rollback:** the preflight prints the actual rank range, module counts and
+  FP32 bytes per adapter. The bank test uses the real loader with simulated CUDA failures.
+  It checks the registry limit, rollback after a failed switch and release after the last
+  routed adapter is unloaded. This is not a measurement of free RAM or VRAM on your machine.
+- **CPU and GPU in isolation:** inspect the CPU pool test and the GPU test separately. The host
+  plan test alone does not run CUDA. The GPU test changes expert IDs without changing physical
+  slots and checks that CPU-owned rows are not updated on the GPU.
+- **Mixed paths:** repeat the Windows pinned check above with each local name in place of
+  `trial-14` (including output filenames). It adds a synthetic routed-only case. First use
+  `--diag-fixed-experts` for GPU prompt computation and CPU verifier rows. Then replace that
+  flag with `--adapt-swaps 0` for a fixed mixed placement, keeping `--reproducible`. Confirm
+  both hits **and** misses from the server log. Do not equate greedy differences across
+  placements with adapter leaks: the two base kernels round differently.
+- **Moving experts:** restore adaptive swaps for a separate stress run. Compare two fresh
+  servers with the same ordered requests, rather than expecting repeated distributions at
+  different placements to be bit-identical. Record startup cache slots, peak RAM/VRAM during
+  loads and switches, and the tier counters. If a load fails, verify the registry and the
+  previous adapter's generation before retrying.
 
 ## B5-style memory and speed checks
 

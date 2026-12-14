@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from lora_reference import GDN, PINNED, SHARED, pinned_adapter, write_fixture
+from lora_reference import GDN, PINNED, ROUTED, SHARED, pinned_adapter, write_fixture
 
 
 CHAT = "chat/completions"
@@ -209,7 +209,10 @@ def exercise_pinned(c, root, name):
 
         generation = load(adapter.name)
         cases[name] = c.run(lora=name)
-        for label, seed, target in (("gdn", 43, GDN), ("shared", 53, SHARED)):
+        isolated = [("gdn", 43, GDN), ("shared", 53, SHARED)]
+        if name != "trial-14":
+            isolated.append(("routed", 73, ROUTED))
+        for label, seed, target in isolated:
             folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root, prefix="qa_")))
             write_fixture(folder, seed, target=target)
             check(load(folder.name) != generation, "generation reused")

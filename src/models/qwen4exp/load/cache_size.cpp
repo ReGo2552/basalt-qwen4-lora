@@ -11,6 +11,7 @@
 #include "window_rows.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
+#include "../lora/bank.hpp"
 #include "split_budget.hpp"
 #include <chrono>
 #include <thread>
@@ -115,6 +116,9 @@ int cache_size(Context& context) {
     // Profiled slots are padded; sizing and allocation must charge the same stride.
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
+    // Ordinary LoRA factors, scratch and the graph descriptors are already reflected in free VRAM.
+    // The routed factors stay on the host; leave room only for their later mapping.
+    uint64_t lora_map = context.lora_bank ? lora::Bank::late_vram() : 0;
     const bool auto_cache = o.expert_cache < 0;
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
@@ -141,7 +145,7 @@ int cache_size(Context& context) {
         // allocates, and what the first requests add (`first_b` of it).  A buffer is counted from its shape by the code
         // that allocates it; the CUDA runtime's own memory (graphs, streams, kernel modules) has no shape and is
         // counted as measured (runtime_figures.hpp).
-        int64_t late_b = 0, first_b = 0;
+        int64_t late_b = (int64_t) lora_map, first_b = 0;
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
         const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         // the verify window's arena as init lays it out for windows of `rows` rows
@@ -232,7 +236,8 @@ int cache_size(Context& context) {
             basalt::platform::HostMemory hm;
             pf.ram_known = basalt::platform::host_available_memory(hm);
             pf.pinnable = hm.pinnable;
-            pf.ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
+            pf.ram_reserve = context.lora_bank ? o.resident_headroom
+                                               : basalt::core::plan_reserve(basalt::platform::ram_reserve());
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
@@ -261,6 +266,15 @@ int cache_size(Context& context) {
                     const double per_gib = f0 > f1 ? (double) (f0 - f1) : 0.0;
                     probed_map = (uint64_t) (per_gib * (double) pinned / (double) pb);
                     late_b += (int64_t) probed_map;
+                    // Do not charge twice for the same mapping. Raise the conservative page-table
+                    // estimate only on drivers whose measured cost is higher.
+                    if (context.lora_bank) {
+                        const auto measured = (uint64_t) (per_gib * lora::Device::kRoutedBytes / (double) pb);
+                        if (measured > lora_map) {
+                            late_b += (int64_t) (measured - lora_map);
+                            lora_map = measured;
+                        }
+                    }
                 }
                 cudaGetLastError();
                 context.pin_map_bytes = std::max(probed_map, basalt::core::pin_mapping_bytes(pinned));
@@ -378,7 +392,8 @@ int cache_size(Context& context) {
         basalt::core::gpu_mem_info(&free_b, &total_b);
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * cache_slot_bytes;   // what the uniform sizing granted
-        const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        const size_t keep = ((size_t) o.vram_reserve_mib << 20) + lora_map;
+        const size_t free_room = free_b > keep ? free_b - keep : 0;
         std::vector<int64_t> blobs;
         blobs.reserve(profile.size());
         for (const auto& pr : profile) blobs.push_back((int64_t) lay.blob_size(pr.first, pr.second));

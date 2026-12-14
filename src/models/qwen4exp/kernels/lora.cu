@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 
 namespace basalt::models::qwen4exp::lora {
@@ -25,6 +26,12 @@ constexpr int kSharedBegin = kGdnBegin + kLayers - kLayers / kInterval;
 constexpr int kSlots = kSharedBegin + kLayers;
 constexpr int kRank = 128, kRows = 256, kThreads = 128;
 constexpr int kHidden = kA3b.embd, kAttention = kA3b.value(), kKv = 2 * 256;
+
+struct Descriptors {
+    Slot ordinary[kSlots];
+    RoutedSlot routed[kLayers];
+};
+static_assert(kLayers == RoutedTable::layers && offsetof(Descriptors, routed) == kSlots * sizeof(Slot));
 
 int slot_of(int64_t layer, Target target) {
     if (layer < 0 || layer >= kLayers) return -1;
@@ -112,6 +119,13 @@ size_t Device::bytes(const Adapter& adapter) {
     return n;
 }
 
+size_t Device::routed_bytes(const Adapter& adapter) {
+    size_t n = 0;
+    for (const auto& p : adapter.projections)
+        if (p.target == Target::ExpertDown) n += (p.a.size() + p.b.size()) * sizeof(float);
+    return n;
+}
+
 size_t Device::max_bytes() {
     // All ordinary targets share one budget: a full-rank QSA adapter still fits without reserving
     // extra VRAM for projections an adapter may not target.
@@ -121,11 +135,52 @@ size_t Device::max_bytes() {
 }
 
 size_t Device::overhead() {
-    return kSlots * sizeof(Slot) + kTargets * kRows * kRank * sizeof(float);
+    return sizeof(Descriptors) + kTargets * kRows * kRank * sizeof(float);
 }
 
 Device::~Device() {
     if (slots_) cudaFree(slots_);
+    if (mapped_host_) cudaFreeHost(mapped_host_);
+}
+
+const RoutedSlot* Device::routed_slot(int64_t layer) const {
+    if (!slots_ || layer < 0 || layer >= kLayers) return nullptr;
+    return reinterpret_cast<const RoutedSlot*>(slots_ + kSlots) + layer;
+}
+
+bool Device::reserve_routed(std::string& err) {
+    if (mapped_host_) return true;
+    int current = -1, can_map = 0;
+    if (!check(cudaGetDevice(&current), "device", err)) return false;
+    if (!slots_ || current != device_) {
+        err = "Qwen4 LoRA: reserving mapped factors on the wrong device or before initialization";
+        return false;
+    }
+    if (!check(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, device_), "mapped host support", err))
+        return false;
+    if (!can_map) {
+        err = "Qwen4 LoRA: routed experts require mapped host memory";
+        return false;
+    }
+    float* host = nullptr;
+    float* alias = nullptr;
+    if (!check(cudaHostAlloc(&host, kRoutedBytes, cudaHostAllocMapped), "reserve mapped expert factors", err) ||
+        !check(cudaHostGetDevicePointer(&alias, host, 0), "map expert factors", err)) {
+        if (host) cudaFreeHost(host);
+        (void) cudaGetLastError();   // the failed reservation must not poison an unrelated generation's launch
+        return false;
+    }
+    mapped_host_ = host;
+    mapped_device_ = alias;
+    return true;
+}
+
+bool Device::release_routed(std::string& err) {
+    if (!mapped_host_) return true;
+    // The bank calls this after a successful unbind and join, when its last routed generation leaves.
+    if (!check(cudaFreeHost(mapped_host_), "release mapped expert factors", err)) return false;
+    mapped_host_ = mapped_device_ = nullptr;
+    return true;
 }
 
 bool Device::init(core::ModelGeometry& g, std::string& err, size_t reserve_bytes) {
@@ -143,7 +198,9 @@ bool Device::init(core::ModelGeometry& g, std::string& err, size_t reserve_bytes
     }
     capacity_ = reserve_bytes ? std::min(reserve_bytes, max_bytes()) : max_bytes();
     if (!check(cudaGetDevice(&device_), "device", err) ||
-        !check(cudaMalloc(&slots_, overhead() + capacity_), "reserve", err) || !bind(nullptr, err))
+        !check(cudaMalloc(&slots_, overhead() + capacity_), "reserve", err) ||
+        // Commit the entire arena before the expert cache reads free VRAM, even on a demand-paged device.
+        !check(cudaMemset(slots_, 0, overhead() + capacity_), "initialize reserve", err) || !bind(nullptr, err))
         return false;
     g.lora = this;
     return true;
@@ -156,24 +213,43 @@ bool Device::bind(const Adapter* adapter, std::string& err) {
         err = "Qwen4 LoRA: binding on the wrong device or before initialization";
         return false;
     }
-    Slot table[kSlots]{};
+    Descriptors table{};
+    RoutedTable host{};
     auto* at = reinterpret_cast<float*>(reinterpret_cast<char*>(slots_) + overhead());
     if (adapter) {
         if (adapter->projections.empty() || bytes(*adapter) > capacity_) {
             err = "Qwen4 LoRA: empty adapter or adapter exceeds the reserved memory";
             return false;
         }
+        const size_t routed = routed_bytes(*adapter);
+        if (routed > kRoutedBytes) {
+            err = "Qwen4 LoRA: expert factors exceed the mapped host window";
+            return false;
+        }
         for (const auto& p : adapter->projections) {
+            if (p.target == Target::ExpertDown) {
+                if (p.layer < 0 || p.layer >= kLayers || table.routed[p.layer].rank ||
+                    p.rank < 1 || p.rank > kRank || !(p.scale > 0) || !std::isfinite(p.scale) ||
+                    p.in != kA3b.ff || p.out != kHidden ||
+                    p.a.size() != (size_t) RoutedTable::experts * p.rank * p.in ||
+                    p.b.size() != (size_t) RoutedTable::experts * p.rank * p.out) {
+                    err = "Qwen4 LoRA: invalid or duplicate routed projection on layer " + std::to_string(p.layer);
+                    return false;
+                }
+                table.routed[p.layer].rank = p.rank;
+                continue;
+            }
             const int i = slot_of(p.layer, p.target);
-            if (i < 0 || table[i].rank || p.rank < 1 || p.rank > kRank || !(p.scale > 0) || !std::isfinite(p.scale) ||
+            if (i < 0 || table.ordinary[i].rank || p.rank < 1 || p.rank > kRank || !(p.scale > 0) || !std::isfinite(p.scale) ||
                 p.in != inputs(p.target) || p.out != outputs(p.target) ||
                 p.a.size() != (size_t) p.rank * p.in || p.b.size() != (size_t) p.rank * p.out) {
                 err = "Qwen4 LoRA: invalid or duplicate projection on layer " + std::to_string(p.layer);
                 return false;
             }
-            table[i] = {at, at + p.a.size(), p.scale, p.rank};
+            table.ordinary[i] = {at, at + p.a.size(), p.scale, p.rank};
             at += p.a.size() + p.b.size();
         }
+        if (routed && !reserve_routed(err)) return false;
     }
 
     // The arena is reused in place. Join all model streams before overwriting it, and publish the descriptors
@@ -181,8 +257,19 @@ bool Device::bind(const Adapter* adapter, std::string& err) {
     ready_ = false;
     if (!check(cudaDeviceSynchronize(), "join before switch", err)) return false;
     if (adapter) {
+        size_t offset = 0;
         for (const auto& p : adapter->projections) {
-            const Slot& slot = table[slot_of(p.layer, p.target)];
+            if (p.target == Target::ExpertDown) {
+                float* a = mapped_host_ + offset;
+                float* b = a + p.a.size();
+                std::memcpy(a, p.a.data(), p.a.size() * sizeof(float));
+                std::memcpy(b, p.b.data(), p.b.size() * sizeof(float));
+                host.slots[p.layer] = {a, b, p.scale, p.rank};
+                table.routed[p.layer] = {mapped_device_ + offset, mapped_device_ + offset + p.a.size(), p.scale, p.rank};
+                offset += p.a.size() + p.b.size();
+                continue;
+            }
+            const Slot& slot = table.ordinary[slot_of(p.layer, p.target)];
             if (!check(cudaMemcpy(slot.a, p.a.data(), p.a.size() * sizeof(float),
                                   cudaMemcpyHostToDevice), "upload A", err) ||
                 !check(cudaMemcpy(slot.b, p.b.data(), p.b.size() * sizeof(float),
@@ -190,9 +277,10 @@ bool Device::bind(const Adapter* adapter, std::string& err) {
                 return false;
         }
     }
-    if (!check(cudaMemcpy(slots_, table, sizeof table, cudaMemcpyHostToDevice), "publish table", err) ||
+    if (!check(cudaMemcpy(slots_, &table, sizeof table, cudaMemcpyHostToDevice), "publish table", err) ||
         !check(cudaDeviceSynchronize(), "join after switch", err)) return false;
-    for (int i = 0; i < kSlots; ++i) ranks_[i] = table[i].rank;
+    for (int i = 0; i < kSlots; ++i) ranks_[i] = table.ordinary[i].rank;
+    routed_host_ = host;
     ready_ = true;
     return true;
 }
@@ -219,7 +307,8 @@ bool Device::add(int64_t layer, Target target, const X* x, Y* y, int64_t rows, v
     const int rank = capture == cudaStreamCaptureStatusNone ? ranks_[i] : kRank;
     if (!rank) return true;
     const int in = inputs(target), out = outputs(target);
-    auto* z = reinterpret_cast<float*>(slots_ + kSlots) + (int) target * kRows * kRank;
+    auto* z = reinterpret_cast<float*>(reinterpret_cast<char*>(slots_) + sizeof(Descriptors)) +
+              (int) target * kRows * kRank;
     for (int64_t start = 0; start < rows; start += kRows) {
         const int n = (int) std::min<int64_t>(rows - start, kRows);
         shrink_kernel<<<dim3(rank, n), kThreads, 0, cs>>>(slots_ + i, x + start * in, z, in);

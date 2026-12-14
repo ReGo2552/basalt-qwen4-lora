@@ -8,23 +8,37 @@ This project is based on [Basalt commit `7e8de8d`](https://github.com/jesdga95/b
 
 ## Adapter support
 
-**v2 preview:** new DeltaNet and shared-expert projections are applied on the
-prompt and during generation, without merging weights. This branch is a complete
-source checkout. Build it in a fresh directory, next to your current installation.
+**Routed preview:** in addition to full-attention, DeltaNet and shared expert
+LoRA, this branch applies a separate low-rank update to the down projection of
+each expert selected for a token. The update runs in the GPU and CPU expert
+paths before mixing, without modifying the model pack.
 
 | Module | Supported PEFT projections |
 | --- | --- |
-| Full attention (QSA) | `self_attn.q_proj`, `k_proj`, `v_proj`, `o_proj` |
+| Full attention (QSA) | `self_attn.q_proj`, `self_attn.k_proj`, `self_attn.v_proj`, `self_attn.o_proj` |
 | DeltaNet (GDN) | `linear_attn.out_proj` |
 | Shared expert | `mlp.shared_expert.down_proj` |
+| Routed experts | `mlp.experts.down_proj` via `target_parameters` |
 
-- Standard PEFT LoRA, one rank (1–128) and scale per adapter. The FP32 factors
-  for all its projections must fit in the **same 105 MiB** device budget.
-- One GPU and one active text request. Other requests can queue. LoRA mode
-  disables cache reuse between requests, including base-model requests.
-- **Not in this preview:** routed `mlp.experts.down_proj` (`target_parameters`),
-  vision, `lm_head`, DoRA, rsLoRA, adapter bias or rank/alpha patterns.
-  An unsupported target rejects the entire adapter; it is not silently dropped.
+**Routed requirements:** Qwen4-35B-A3B, one GPU, expert pool enabled (do not
+set `--no-pool`) and uniform **native NVFP4 or MXFP8** experts on every routed
+target layer. Routed factors use the logical expert ID, not the VRAM slot.
+Unsupported layers or formats reject the entire adapter. Use standard PEFT
+LoRA, not DoRA, rsLoRA, adapter bias, vision or `lm_head`. The adapter may
+specify literal module paths for rank and alpha, not arbitrary regexes. Factor
+sizes must fit the limits below.
+
+**Serving limits:** one active text request, with queueing; no cross-request
+cache reuse in `--lora-root` mode. The device buffer holds 105 MiB of ordinary
+factors. The host registry holds up to eight loaded adapters and 512 MiB of
+combined FP32 factors. Routed factors for the active adapter share a single
+160 MiB mapped host memory window, allocated on the first routed load and freed
+after the last routed adapter is unloaded. The loader can refuse an adapter if
+pinnable RAM is too low. The cache planner reserves headroom for the adapter
+copies and mapping; the 160 MiB of factors is not a VRAM allocation.
+
+If you only want the earlier source with DeltaNet and shared experts, use
+[`v2-preview`](https://github.com/ReGo2552/basalt-qwen4-lora/tree/v2-preview).
 
 ## Build
 
@@ -34,8 +48,8 @@ Visual Studio 2022 with MSVC 19.44 or newer and CUDA integration on Windows. The
 [build guide](docs/building.md) covers the toolchain and Python environment.
 
 ```sh
-git clone --branch v2-preview --single-branch https://github.com/ReGo2552/basalt-qwen4-lora.git basalt-lora-v2
-cd basalt-lora-v2
+git clone --branch v2-routed-preview --single-branch https://github.com/ReGo2552/basalt-qwen4-lora.git basalt-lora-routed
+cd basalt-lora-routed
 cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
 cmake --build --preset release
 ```
@@ -44,15 +58,22 @@ The build produces `bin/basalt` on Linux and `bin\basalt.exe` on Windows.
 
 ## Verify on Windows / RTX 5060
 
-Use your [Qwen4-35B-A3B NVFP4 pack](docs/models/qwen4-35b-a3b.md) and a dedicated
-adapter directory. Put the original `adapter_config.json` and `adapter_model.safetensors`
-from [ARA trial-14](https://huggingface.co/rockerBOO/Qwen4-35B-A3B-heretic-ara-lora/tree/66775e2a78b790da56612f521cb99fef810e4a66/trial-14)
-in `D:\models\adapters\trial-14`. Use regular files, not links. The
-[pi-adapted checkpoint](https://huggingface.co/harness-hub/Qwen4-35B-A3B-pi-adapted)
-is also an example for QSA only.
+Use your [Qwen4-35B-A3B NVFP4 pack](docs/models/qwen4-35b-a3b.md). In a
+dedicated adapter directory, create a child folder named for the chosen fixture.
+Put its unmodified `adapter_config.json` and `adapter_model.safetensors` there
+as regular files, not links. The [pinned revisions](docs/models/qwen4-lora-qa.md#routed-expert-checks)
+are verified by the probe.
 
-In PowerShell, from the checkout root, edit the two absolute paths and start
-the server. The first run uses an 8K context and speculative decoding off.
+| Local folder | Adapter | Routed layers |
+| --- | --- | ---: |
+| `trial-14` | [ARA, first release](https://huggingface.co/rockerBOO/Qwen4-35B-A3B-heretic-ara-lora/tree/66775e2a78b790da56612f521cb99fef810e4a66/trial-14) | 0 |
+| `OpenUncensored` | [FP32, 9ee1c4d](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA/tree/9ee1c4d4a1857b24a48693361224671d3b54e30c) | 26 |
+| `nchapman` | [Heretic, BF16, 42da444](https://huggingface.co/nchapman/Qwen4-35B-A3B-Heretic-LoRA/tree/42da444aaa30ef26484db17e8960667bc9067ecc) | 31 |
+
+If you have not checked `trial-14` yet, use it to verify ordinary targets
+before trying the routed adapters. In PowerShell, from the checkout root,
+edit these paths and start the server with an 8K context and speculative
+decoding off. Leave the expert pool enabled.
 
 ```powershell
 $Pack = 'D:\models\Qwen4-35B-A3B-NVFP4.basalt'
@@ -61,37 +82,41 @@ uv sync --locked --group test
 .\bin\basalt.exe serve $Pack --host 127.0.0.1 --port 8080 --max-running 1 --max-context 8192 --kv nvfp4 --ple-io ram --spec 0 --reproducible --diag-fixed-experts --lora-root $QA
 ```
 
-In a second PowerShell, from the same directory, set `$Pack` and `$QA` to
-the same absolute paths and run this against the idle server:
+In a second PowerShell, set the same two paths, choose the local folder name
+and run the probe against the idle server:
 
 ```powershell
-.\.venv\Scripts\python.exe tests/models/qwen4exp/check_lora_http.py --root $QA --pack $Pack --pinned trial-14 --draft off > trial-14-direct.json
+$Adapter = 'OpenUncensored'
+.\.venv\Scripts\python.exe tests/models/qwen4exp/check_lora_http.py --root $QA --pack $Pack --pinned $Adapter --draft off > "$Adapter-direct.json"
 ```
 
-The check verifies both adapter files by SHA-256, reads the pack twice, and
-tests switching between the base model, the trained adapter and two temporary
-single-target adapters. See [TESTING.md](TESTING.md) for what to compare.
-Omit `--reproducible --diag-fixed-experts` for normal use.
+The first diagnostic run uses GPU prompt computation and CPU verifier experts.
+The probe verifies the adapter files, checks that the pack hash is unchanged,
+and compares the base model, trained adapter and synthetic single-target
+adapters. Repeat with `nchapman`, then follow [TESTING.md](TESTING.md) to check
+mixed GPU/CPU placement. Do not copy diagnostic flags into performance runs.
 
 ## Serve with an adapter
 
-Send `{"lora_name":"trial-14"}` to `POST /v1/load_lora_adapter` while the
-server is idle. Set `"lora":"trial-14"` in the body of `POST /v1/chat/completions`
+Send `{"lora_name":"OpenUncensored"}` to `POST /v1/load_lora_adapter` while the
+server is idle. Set `"lora":"OpenUncensored"` in the body of `POST /v1/chat/completions`
 to select it. Send the same load body to `POST /v1/unload_lora_adapter`
 to unload it. Requests without `lora` use the base model.
 
 ## Verification
 
 Basalt v0.7.3 built and linked on Linux in Release mode with CUDA 13.2 for
-`sm_120`. Both CTest host checks passed, and the CPU loader matched an independent
-NumPy reference across all 80 projections in the pinned `trial-14` adapter.
-The Python suite passed 38 tests plus four subtests. The HTTP probe passed with
-a scripted engine in both direct and draft modes.
+`sm_120`. Five LoRA and five related CPU CTests passed. The Python suite passed
+39 tests plus four subtests. The native CPU pool tests passed for NVFP4 and
+MXFP8, and a simulated device failure exercised adapter rollback.
 
-Three CUDA parity tests were skipped because the build host had no GPU.
+The CPU preflight passed with the real `trial-14`, `OpenUncensored` and
+`nchapman` adapter files. The independent mathematical reference checked all
+256 expert IDs on every routed target layer. These checks do not run the model.
+
+Four CUDA parity tests were skipped because the build host had no GPU.
 **Real GPU inference, Windows builds and long-context performance were not
-tested.** The [verification guide](docs/models/qwen4-lora-qa.md) covers those
-checks and the RTX 5060 8 GB profile.
+tested.** See [TESTING.md](TESTING.md) for the remaining RTX 5060 checks.
 
 ## License
 

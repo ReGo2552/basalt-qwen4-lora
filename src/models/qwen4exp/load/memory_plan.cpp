@@ -8,6 +8,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "context.hpp"
+#include "../lora/bank.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
 
@@ -257,6 +258,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += 2 * book;
     }
     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits
+    if (!o.lora_root.empty()) {
+        c.workspace += core::cuda_malloc_bytes(lora::Device::max_bytes() + lora::Device::overhead()) +
+                       lora::Bank::late_vram();
+        p.host.pinned += lora::Device::kRoutedBytes;   // peak, when a routed adapter has been loaded
+    }
 
     // the session: the elastic KV backs its first cells at start, the rest come out of the cache's last slots
     {

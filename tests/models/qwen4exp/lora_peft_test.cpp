@@ -1,11 +1,13 @@
 // CPU-only PEFT import checks. A directory argument validates an external adapter instead of building fixtures.
 #include "basalt/models/qwen4exp/lora/peft.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -128,13 +130,18 @@ void test() {
     bad_config("k_proj", "v_proj");
     bad_config("k_proj", "down_proj");
     bad_config(R"("r":2)", R"("r":2,"\u0072":2)");
-    bad_config("{}", R"({"k_proj":2})");
+    bad_config("{}", R"({"k_proj":3})");
+    bad_config("{}", R"({"k_proj":0})");
+    bad_config("{}", R"({"k_proj":129})");
+    bad_config("{}", R"({"k_proj":2.5})");
+    bad_config("{}", R"({"v_proj":2})");
+    bad_config("{}", R"({"k_.*":2})");
     for (const char* r : {"0", "-1", "129", "1.5", "2e0", "9999999999999999999999999"})
         bad_config(R"("r":2)", std::string("\"r\":") + r);
     for (const char* alpha : {"-1", "0", "1e90", "1e-500", "NaN", "\"4\""})
         bad_config(R"("lora_alpha":5)", std::string("\"lora_alpha\":") + alpha);
     for (const char* bad : {R"("use_dora":true)", R"("use_rslora":true)", R"("use_mora":true)", R"("lora_bias":true)",
-                            R"("modules_to_save":["lm_head"])", R"("alpha_pattern":{"k_proj":7})",
+                            R"("modules_to_save":["lm_head"])", R"("alpha_pattern":{"k_proj":0})",
                             R"("fan_in_fan_out":true)", R"("init_lora_weights":"pissa")",
                             R"("layers_to_transform":[3,7])", R"("alora_invocation_tokens":[1])"})
         bad_config("{", std::string("{") + bad + ",");
@@ -254,7 +261,76 @@ void test() {
     Fixture missing = residual;
     missing.json = change(missing.json, R"(["model.)", R"(["model.language_model.layers.1.linear_attn.out_proj","model.)");
     invalid(missing, "missing layer-qualified pair");
-    std::printf("ok: FP16/BF16/F32, Q/K/V/O, GDN, shared, %d invalid fixtures rejected atomically\n", rejected);
+    // PEFT ParamWrapper: the config names the parameter but tensors name its parent.
+    // The rank override is per expert; the first matching alpha rule wins.
+    Fixture experts(R"({"peft_type":"LORA","r":1,"lora_alpha":5,"base_model_name_or_path":"Qwen/Qwen4-35B-A3B",)"
+                    R"("rank_pattern":{"mlp\\.experts\\.down_proj":2},)"
+                    R"("alpha_pattern":{"^model.language_model.layers.0.mlp.experts.down_proj$":6,"down_proj":8},)"
+                    R"("target_modules":[],"target_parameters":["model.language_model.layers.0.mlp.experts.down_proj"]})");
+    const std::string stem = "base_model.model.model.language_model.layers.0.mlp.";
+    const size_t b = experts.tensor(stem + "experts", 'B', 2048, 512, 0);
+    const size_t a = experts.tensor(stem + "experts", 'A', 512, 512, 0);
+    for (int e = 0; e < 256; ++e) {
+        for (int r = 0; r < 2; ++r) {
+            const float value = (float) (e * 2 + r + 1);
+            experts.put_float(a + ((e * 2 + r) * 512 + 511) * 4, value);
+            for (int row : {0, 63, 64, 2047})
+                experts.put_float(b + ((row * 2 + r) * 256 + e) * 4, value + (float) row);
+        }
+    }
+    experts.save(dir);
+    if (!load_peft(dir.name(), out, err, experts.data.size())) throw std::runtime_error(err);
+    check(out.projections.size() == 1, "expected one fused expert parameter");
+    const auto& ep = out.projections.front();
+    check(ep.target == Target::ExpertDown && ep.layer == 0 && ep.rank == 2 && ep.scale == 3 &&
+          ep.in == 512 && ep.out == 2048 && ep.a.size() == 512 * 512 && ep.b.size() == 512 * 2048,
+          "routed dimensions, rank override or PEFT scale");
+    for (int e = 0; e < 256; ++e) {
+        for (int r = 0; r < 2; ++r) {
+            const float value = (float) (e * 2 + r + 1);
+            check(ep.a[(e * 2 + r) * 512 + 511] == value, "wrong expert/rank in A");
+            for (int row : {0, 63, 64, 2047})
+                check(ep.b[(e * 2048 + row) * 2 + r] == value + (float) row, "interleaved expert/rank in B");
+        }
+    }
+    for (const char* path : {"mlp.shared_expert.down_proj", "mlp.experts.gate_up_proj", "mlp.experts",
+                             "mlp.experts.down_proj.weight"}) {
+        Fixture f = experts;
+        f.json = change(f.json, ".mlp.experts.down_proj\"]", "." + std::string(path) + "\"]");
+        invalid(f, path);
+    }
+    for (const char* path : {"experts.down_proj", "experts.0.down_proj", "experts.base_layer", "shared_expert.down_proj"}) {
+        Fixture f = experts;
+        f.manifest = change(f.manifest, ".experts.lora_", "." + std::string(path) + ".lora_");
+        invalid(f, path);
+    }
+    Fixture wrong = experts;
+    wrong.json = change(wrong.json, "target_parameters", "other_parameters");
+    invalid(wrong, "undeclared wrapped parameter");
+    wrong = experts;
+    wrong.json = change(wrong.json, "{", R"({"lora_dropout":0.1,)");
+    invalid(wrong, "nonzero parameter dropout");
+    wrong = experts;
+    wrong.manifest = change(wrong.manifest, "2048,512", "2048,2,256");
+    invalid(wrong, "unexpected unflattened expert B");
+    wrong = experts;
+    wrong.manifest = change(wrong.manifest, "512,512", "256,512");
+    invalid(wrong, "missing expert rank lanes");
+    wrong = experts;
+    wrong.put_float(b + (2048 * 512 - 1) * 4, std::numeric_limits<float>::infinity());
+    invalid(wrong, "nonfinite final expert B");
+
+    // Same suffix, distinct projections and ranks. Neither inherits the other's declaration.
+    experts.json = change(experts.json, "[]", R"(["down_proj"])");
+    experts.tensor(stem + "shared_expert.down_proj", 'A', 1, 512, 2);
+    experts.tensor(stem + "shared_expert.down_proj", 'B', 2048, 1, 1);
+    experts.save(dir);
+    if (!load_peft(dir.name(), out, err)) throw std::runtime_error(err);
+    check(out.projections.size() == 2 && out.projections.front().target == Target::SharedDown &&
+          out.projections.front().rank == 1 && out.projections.front().scale == 8 &&
+          out.projections.back().target == Target::ExpertDown && out.projections.back().rank == 2 &&
+          out.projections.back().scale == 3, "shared and routed down_proj collision");
+    std::printf("ok: FP16/BF16/F32, Q/K/V/O, GDN, shared, routed, %d invalid fixtures rejected atomically\n", rejected);
 }
 
 }  // namespace
@@ -266,11 +342,25 @@ int main(int argc, char** argv) {
             Adapter adapter;
             std::string err;
             if (!load_peft(argv[i], adapter, err)) throw std::runtime_error(err);
-            size_t bytes = 0;
-            for (const auto& p : adapter.projections) bytes += sizeof(float) * (p.a.size() + p.b.size());
-            const auto& p = adapter.projections.front();
-            std::printf("ok: %zu projections, rank %d, scale %g, %zu bytes FP32\n",
-                        adapter.projections.size(), p.rank, p.scale, bytes);
+            size_t bytes = 0, routed_bytes = 0, routed_count = 0, gdn = 0, shared = 0;
+            int lo = 128, hi = 0;
+            for (const auto& p : adapter.projections) {
+                const auto n = sizeof(float) * (p.a.size() + p.b.size());
+                bytes += n;
+                if (p.target == Target::ExpertDown) {
+                    routed_bytes += n;
+                    ++routed_count;
+                }
+                gdn += p.target == Target::GdnOut;
+                shared += p.target == Target::SharedDown;
+                lo = std::min(lo, p.rank);
+                hi = std::max(hi, p.rank);
+            }
+            const auto total = adapter.projections.size();
+            std::printf("ok: %zu projections (QSA %zu, GDN %zu, shared %zu, routed %zu), "
+                        "rank %d..%d, %zu bytes FP32 (%zu ordinary + %zu routed)\n",
+                        total, total - gdn - shared - routed_count, gdn, shared, routed_count,
+                        lo, hi, bytes, bytes - routed_bytes, routed_bytes);
         }
         return 0;
     } catch (const std::exception& e) {

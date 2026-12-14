@@ -58,7 +58,10 @@ int model(Context& context) {
             return fatal_start_error("runtime LoRA requires Qwen4-35B-A3B on one GPU with --max-running 1");
         }
         lora_bank.emplace();
-        if (!lora_bank->init(g, err)) return fatal_start_error("runtime LoRA: " + err);
+        if (!lora_bank->init(g, err, !o.no_pool)) return fatal_start_error("runtime LoRA: " + err);
+        // Keep the resident expert copy from consuming the registry and its bounded load/switch peak.
+        o.resident_headroom = std::max(o.resident_headroom, core::plan_reserve(platform::ram_reserve())) +
+                              lora::Bank::host_headroom();
         context.lora_bank = &*lora_bank;
     }
     basalt::core::LoadPlan reads;

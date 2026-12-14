@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy as np
 from safetensors.numpy import load_file
 
-from lora_reference import ALL_SHAPES, GDN, QSA, SHAPES, SHARED, key, pinned_adapter, project, write_fixture
+from lora_reference import (ALL_SHAPES, GDN, QSA, ROUTED, SHAPES, SHARED, key, pinned_adapter,
+                            project, routed_delta, write_fixture)
 
 
 class LoraReference(unittest.TestCase):
@@ -68,6 +69,30 @@ class LoraReference(unittest.TestCase):
             for batch in (slice(None), slice(8, 9), slice(9, 17)):
                 out = residual[batch] + gate[batch] * project(x[batch], base[batch], a, b, 16)
                 np.testing.assert_allclose(out[:, rows], ref[batch], rtol=1e-11, atol=1e-12)
+
+    def test_routed_interleaving_and_mix(self):
+        folder = self.root / "routed"
+        write_fixture(folder, 73, layers=[8], target=ROUTED)
+        weights = load_file(folder / "adapter_model.safetensors")
+        a, b = [weights[key(8, ROUTED, side)].astype(np.float64) for side in "AB"]
+        ids = np.array([255, 7, 0, 3, 10, 81, 23, 9, 7, 1, 200, 8, 255, 0, 25, 16])
+        x = np.random.default_rng(16).normal(size=(16, 512))
+        mix = np.arange(1, 17).reshape(2, 8)
+        mix = mix / mix.sum(axis=1, keepdims=True)
+        delta = routed_delta(x, ids, a, b, 4)
+        outputs = [0, 701, 2047]
+        ref = []
+        for e, h in zip(ids, x):
+            # Two explicit dense outer products. A is expert-major; B uses every 256th column.
+            dense = np.outer(b[outputs, e], a[2 * e]) + np.outer(b[outputs, 256 + e], a[2 * e + 1])
+            ref.append(2 * dense @ h)
+        np.testing.assert_allclose(delta[:, outputs], ref, atol=1e-12, rtol=1e-11)
+        expected = np.einsum("tk,tko->to", mix, np.array(ref).reshape(2, 8, -1))
+        got = (mix[:, :, None] * delta.reshape(2, 8, -1)).sum(axis=1)
+        np.testing.assert_allclose(got[:, outputs], expected, atol=1e-12, rtol=1e-11)
+        for bad in (-1, 256):
+            with self.assertRaises(ValueError):
+                routed_delta(x[:1], np.array([bad]), a, b, 4)
 
     def test_pinned_adapter_rejects_replacement(self):
         folder = self.root / "trial-14"

@@ -1,28 +1,39 @@
 # Verification
 
-Run the [RTX 5060 quick start](README.md#verify-on-windows--rtx-5060) with a fresh build,
-a dedicated local adapter directory and no other clients. The pinned check uses the first
-`trial-14` release (rank 50, alpha 50): 10 full-attention, 30 DeltaNet and 40 shared-expert
-projections. Use the original files; do not strip targets to force an adapter to load.
+Use the [RTX 5060 quick start](README.md#verify-on-windows--rtx-5060) with a fresh
+build, a dedicated local adapter directory and no other clients. Keep the two
+original files from each pinned revision. This branch does not ship model or
+adapter weights.
 
-## What counts as a pass?
-
-1. **On the host**, [compare the C++ loader against NumPy](docs/models/qwen4-lora-qa.md#no-model-no-gpu).
-   The expected failure for a QSA projection on layer 0 is deliberate.
-2. **With a Blackwell GPU**, run these tests from the build's source directory:
+1. **Verify the ordinary paths first.** Run `trial-14` on a matching Qwen4-35B-A3B
+   NVFP4 pack at 8K with `--spec 0`. The expected rank is 50 across 10 QSA, 30
+   DeltaNet and 40 shared-expert projections.
+2. **Verify the routed inputs.** The [CPU reference and bank tests](docs/models/qwen4-lora-qa.md#routed-expert-checks)
+   check both pinned adapters: 52 ordinary plus 26 routed layers for `OpenUncensored`
+   and 62 plus 31 for `nchapman`. Each routed layer has rank 2 for each of its 256
+   experts and a scale of 1. These are adapter layout checks, not model inference.
+3. **Run the native checks.** From the source directory of the build:
 
    ```sh
-   ctest --test-dir build -C Release --output-on-failure -R '^(qwen4exp_lora_peft_test|lora_protocol_test|qsa_lora_parity|shared_lora_parity|gdn_lora_parity)$'
+   ctest --test-dir build -C Release --output-on-failure -R '^(qwen4exp_lora_(peft|cpu|bank)_test|lora_protocol_test|routed_lora_plan_test|qsa_lora_parity|shared_lora_parity|gdn_lora_parity|routed_lora_parity)$'
    ```
 
-   Confirm all five ran. The lightweight DeltaNet test skips the 32K stress case. A skipped CUDA test is **not** a pass.
-3. **With your own pack**, check the exit code and save `trial-14-direct.json` and the server
-   log. The probe compares the first and later log probabilities, tests that base-model
-   results return after switching, and verifies that the pack hash is unchanged. The visible
-   text alone cannot tell you whether an adapter was applied.
-4. Only then repeat with [DFlash2 or MTP](docs/models/qwen4-lora-qa.md#trained-adapter-on-rtx-5060-8-gib).
-   Compare the greedy output tokens against the matching direct run; measure draft acceptance
-   separately. Do not mix in performance flags or change the prompt between paired runs.
+   A skipped CUDA test is **not** a pass. `gdn_lora_parity` avoids the 32K stress
+   allocation, and `routed_lora_plan_test` only checks host-side launch planning.
+4. **Run the two real routed adapters, one at a time.** Start with
+   `--diag-fixed-experts` to route prompt experts to GPU and verifier experts to
+   CPU. Restart with `--adapt-swaps 0` instead of `--diag-fixed-experts` for a
+   fixed mixed run. Verify hits and misses in the log and save each report under
+   a different filename. Compare repeats within the same placement, not outputs
+   across different CPU and GPU kernels. Those may round differently.
+5. **Leave speculation and long contexts for separate runs.** Compare greedy
+   tokens for the same placement and prompt before evaluating drafter acceptance
+   or measuring peak RAM/VRAM, throughput and expert-cache size. Full instructions
+   for [mixed placement, swaps and longer contexts](docs/models/qwen4-lora-qa.md#routed-expert-checks)
+   are in the detailed guide.
 
-The [complete guide](docs/models/qwen4-lora-qa.md) includes synthetic adapters, HTTP isolation
-tests and a staged 32K/128K/256K memory and speed check.
+If admission fails, keep the exact error and the engine log. Check that the pack
+has uniform native NVFP4/MXFP8 experts at the targeted layers, the pool is enabled,
+and the driver has enough available pinnable RAM. A failed admission must not
+register the new adapter. Verify that the previous generation still works before
+retrying.

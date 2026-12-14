@@ -7,14 +7,16 @@
 
 namespace basalt::models::qwen4exp::lora {
 
-enum class Target { Q, K, V, O, GdnOut, SharedDown };
+enum class Target { Q, K, V, O, GdnOut, SharedDown, ExpertDown };
 
 struct Projection {
     int layer = 0;      ///< zero-based model layer, not the QSA ordinal
     Target target = Target::Q;
     int rank = 0, in = 0, out = 0;
     float scale = 0;    ///< alpha / rank
-    std::vector<float> a, b;   ///< row-major [rank,in] and [out,rank]; Q includes its output gate
+    // Row-major [rank,in] and [out,rank]; Q includes its output gate. For ExpertDown each is
+    // prefixed by a 256-entry logical expert dimension; rank and scale are per expert.
+    std::vector<float> a, b;
 };
 
 struct Adapter {

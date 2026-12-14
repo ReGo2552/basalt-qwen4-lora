@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/lora/peft.hpp"
+#include "basalt/models/qwen4exp/lora/routed.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -18,7 +19,9 @@ public:
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
 
-    static size_t bytes(const Adapter& adapter);
+    static size_t bytes(const Adapter& adapter);   // ordinary factors, copied to the device
+    static size_t routed_bytes(const Adapter& adapter);
+    static constexpr size_t kRoutedBytes = 160u << 20;   // one mapped host window, only with routed adapters
     static size_t max_bytes();
     static size_t overhead();
 
@@ -27,6 +30,14 @@ public:
     // Only at a serialized request boundary. Flush all prefix/session state when switching. nullptr selects the base.
     // If upload fails the caller must not run a graph until a successful rebind.
     bool bind(const Adapter* adapter, std::string& err);
+
+    // Graphs keep a stable device descriptor even when no adapter is selected. Only eager
+    // execution can skip a layer on the host's current rank.
+    const RoutedSlot* routed_slot(int64_t layer) const;
+    bool routed_active(int64_t layer) const {
+        return ready_ && layer >= 0 && layer < RoutedTable::layers && routed_host_.slots[layer].rank > 0;
+    }
+    const RoutedTable& routed_host() const { return routed_host_; }
 
     // Eager execution can skip producing the projection input for a missing slot. Graphs must always keep it.
     bool may_add(int64_t layer, Target target, void* stream) const;
@@ -37,6 +48,12 @@ public:
     bool add(int64_t layer, Target target, const X* x, Y* y, int64_t rows, void* stream, std::string& err) const;
 
 private:
+    friend class Bank;
+    bool reserve_routed(std::string& err);
+    bool release_routed(std::string& err);
+    float* mapped_host_ = nullptr;
+    float* mapped_device_ = nullptr;
+    RoutedTable routed_host_;
     Slot* slots_ = nullptr;
     size_t capacity_ = 0;
     int device_ = -1;
