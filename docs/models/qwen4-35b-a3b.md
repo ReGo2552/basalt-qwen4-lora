@@ -204,3 +204,31 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
+
+## Runtime LoRA (QSA projections)
+
+For text requests on a single GPU, `basalt serve` can apply ordinary PEFT LoRA to this model's full-attention
+QSA `q_proj`, `k_proj`, `v_proj` and `o_proj` without modifying the model pack or its quantized weights.
+Use `--max-running 1`; requests can queue but cannot run in parallel on this worker. GDN, experts, indexer,
+vision and `lm_head` adapter targets are not supported. An adapter with an unsupported target is refused in full.
+
+Put trusted adapters in named subdirectories under one absolute directory. Each requires `adapter_config.json`
+and `adapter_model.safetensors`. For example, with `/models/adapters/pi` already populated:
+
+```bash
+basalt serve /models/Qwen4-35B-A3B-NVFP4.basalt --host 127.0.0.1 --port 8080 \
+  --max-running 1 --max-context 32768 --spec 0 --lora-root /models/adapters
+curl -fsS http://127.0.0.1:8080/v1/load_lora_adapter \
+  -H 'Content-Type: application/json' -d '{"lora_name":"pi"}'
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"MODEL_ID","lora":"pi","messages":[{"role":"user","content":"Write a tiny Go test."}],"max_tokens":80}'
+curl -fsS http://127.0.0.1:8080/v1/unload_lora_adapter \
+  -H 'Content-Type: application/json' -d '{"lora_name":"pi"}'
+```
+
+Use the ID returned by `GET /v1/models` for `MODEL_ID`. Omit `lora` to run the base model; use
+`GET /v1/lora_adapters` to list registered names. Registration and selection do not restart the engine.
+Use a trusted local server and configure authentication before exposing it beyond localhost. The fixed
+adapter workspace is reserved before sizing the expert cache, and cross-request prompt and conversation
+reuse is disabled in this mode. Omit `--lora-root` to retain the original serving path and cache policy.
