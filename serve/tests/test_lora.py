@@ -54,8 +54,11 @@ while line := pipe.readline():
             assert words[1] == "UNLOAD" and len(words) == 3
             del entries[gen]
         print("LORA OK", gen, flush=True)
-    if words[0] in ("GENT", "GEN"):
+    if words[0] in ("GENT", "GEN", "GENI"):
         size = next(s for s in words[2:] if "=" not in s)
+        if words[0] == "GENI":
+            path = " ".join(words[words.index(size):-1])
+            assert Path(path).read_bytes() == b"image rows"
         if words[0] == "GENT":
             body = pipe.read(int(size))
             print("PT", len(body), words[1], flush=True)
@@ -141,11 +144,40 @@ class LoRA(unittest.TestCase):
             self.call(path, {"lora": "A", "prompt": "hi"}, 400)
         media = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
         err = self.call(CHAT, {"lora": "A", "messages": [{"role": "user", "content": media}]}, 400)
-        self.assertIn("text only", err["error"]["message"])
+        self.assertIn("--vision", err["error"]["message"])
+        video = [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}}]
+        err = self.call(CHAT, {"lora": "A", "messages": [{"role": "user", "content": video}]}, 400)
+        self.assertIn("video", err["error"]["message"])
         self.assertEqual(self.svc.lora.users, {})
         del self.engine.info["lora"]
         self.call(RAW, {"prompt": "hi", "lora": "A"}, 400)
         self.call(LOAD, {"lora_name": "B"}, 400)
+
+    def test_image_history_keeps_the_pinned_generation(self):
+        vision = self.svc.vision = mock.Mock(in_engine=False)
+        vision.read.return_value = [b"image"]
+        rows = self.root / "image rows.sve"
+
+        def encode(images):
+            self.assertEqual(images, [b"image"])
+            rows.write_bytes(b"image rows")
+            return rows, [2]
+
+        vision.encode.side_effect = encode
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        history = [{"role": "user", "content": [image]},
+                   {"role": "assistant", "content": "OK"},
+                   {"role": "user", "content": "What color?"}]
+        chat = {"messages": history, "enable_thinking": False, "max_tokens": 1}
+        a = self.call(LOAD, {"lora_name": "A"})["generation"]
+        b = self.call(LOAD, {"lora_name": "B"})["generation"]
+        for name, generation, expected in (("A", a, "A"), (None, None, "_"), ("B", b, "B")):
+            out = self.call(CHAT, dict(chat, lora=name), generation=generation)
+            self.assertEqual(out["choices"][0]["message"]["content"], expected)
+        self.call(UNLOAD, {"lora_name": "A"})
+        self.call(CHAT, dict(chat, lora="A"), 400)
+        self.assertEqual(vision.encode.call_count, 3)
+        self.assertFalse(self.svc.lora.users)
 
     def test_reload_uses_a_new_generation_on_both_prompt_paths(self):
         # A name may be reused. Only the pinned generation, never that name or the last

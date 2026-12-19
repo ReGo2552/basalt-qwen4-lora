@@ -2,7 +2,10 @@
 // Its rolling state depends on every processed ID and the selected generation.
 #include "session_runtime.hpp"
 
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <string>
@@ -58,6 +61,12 @@ struct TestSession final : ModelSession {
         read(r.pos, r.tokens, r.n_tokens);
         return {};
     }
+    Result prefill_embeddings(const float* rows, int n, int64_t pos, ImageGrid) override {
+        require(n == 1, "expected one image row");
+        const auto token = static_cast<int32_t>(rows[0]);
+        read(pos, &token, 1);
+        return {};
+    }
     Result decode_window(const DecodeRequest& r) override {
         read(r.pos, r.tokens, r.n_tokens);
         require(r.n_tokens == 1 && r.next_token != nullptr, "expected direct decode");
@@ -73,6 +82,9 @@ void run(bool lora, int cache) {
     options.spec = 0;
     options.prompt_cache = cache;
     options.lora_root = lora ? "synthetic" : "";
+    options.vision = true;
+    options.image_pad_id = 300;
+    options.video_pad_id = 301;
     options.conversation_cache_min_tokens = 128;   // isolate live hits from parked-image hits
     core::ModelFile file;
     Started started;
@@ -111,6 +123,34 @@ void run(bool lora, int cache) {
     gen(0, 32, 0);
     gen(0, 34, cache ? 32 : 0);
     if (!lora) return;
+    // The generation must reach the image rows as well as the surrounding text.
+    const auto path = std::filesystem::temp_directory_path() /
+        ("lora rows " + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".sve");
+    const auto u8 = path.u8string();
+    const std::string file_name(u8.begin(), u8.end());
+    const auto image = [&](uint64_t id, float row) {
+        const int32_t hdr[] = {kEmbeddingsMagic, 1, 1, 1, 1};
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+        out.write(reinterpret_cast<const char*>(&row), sizeof row);
+        out.close();
+        require(out.good(), "write image fixture");
+        sess.first = -1;
+        const std::string key = id ? "lora=" + std::to_string(id) + " " : "";
+        if (id == 1) {
+            command("GENI 1 " + key + file_name + " 1,301,3");
+            require(sess.first == -1 && sess.bound == 0, "video request selected an adapter");
+        }
+        command("GENI 1 " + key + file_name + " 1,300,3");
+        std::filesystem::remove(path);
+        const uint64_t expected = ((id * 257 + 1) * 257 + static_cast<uint64_t>(row)) * 257 + 3;
+        require(sess.first == 0 && sess.bound == id && sess.held == 3 && sess.checksum == expected,
+                "wrong generation or image in GENI");
+    };
+    image(1, 11);
+    image(2, 11);
+    image(2, 22);
+    image(0, 22);
     gen(1, 36, 0);
     gen(1, 38, cache ? 36 : 0);
     gen(2, 40, 0);

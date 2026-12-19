@@ -207,8 +207,11 @@ The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, n
 
 ## Runtime LoRA (QSA, DeltaNet, shared and routed experts)
 
-For text requests on a single GPU, `basalt serve` can apply separate PEFT LoRA factors without
-modifying the model pack or its quantized weights. Supported modules are the QSA projections
+On a single GPU, `basalt serve` can apply separate PEFT LoRA factors without modifying the
+model pack or its quantized weights. With vision enabled, `/v1/chat/completions` accepts
+images anywhere in the chat history. The adapter applies to the language model and leaves
+the image encoder unchanged. Video input with an adapter is unsupported.
+Supported modules are the QSA projections
 `self_attn.q_proj`, `self_attn.k_proj`, `self_attn.v_proj` and `self_attn.o_proj`, the DeltaNet output
 `linear_attn.out_proj` and the shared expert's `mlp.shared_expert.down_proj`. The last update is
 applied before the shared expert's scalar gate.
