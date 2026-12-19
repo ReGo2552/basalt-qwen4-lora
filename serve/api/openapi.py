@@ -80,7 +80,8 @@ def _schemas() -> dict:
                 "required": ["name"]}],
             "additionalProperties": True},
         "LoRAChoice": {"type": ["string", "null"], "description":
-                       "One loaded adapter name; omit or pass null for base. Text only; requires --lora-root."},
+                       "One loaded adapter name; omit or pass null for base. Requires --lora-root. "
+                       "Chat requests can include images when vision is enabled."},
         "LoRAControl": {"type": "object", "properties": {
             "lora_name": {"type": "string", "description": "Name of one trusted subdirectory, not a path."}},
             "required": ["lora_name"], "additionalProperties": False},

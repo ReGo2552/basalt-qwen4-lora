@@ -300,8 +300,13 @@ Flow Request::parse() {
 
     // Bind before the first prompt operation. Every run, including a stock run after a failed bind,
     // explicitly selects its generation. Never ignore an adapter key on an unsupported engine.
-    if (bad_lora || (req_lora && (geni || runtime_.o.lora_root.empty()))) {
-        std::printf("ERR lora: expected a loaded generation on a text request with --lora-root\n");
+    if (bad_lora || (req_lora && runtime_.o.lora_root.empty())) {
+        std::printf("ERR lora: expected a loaded generation with --lora-root\n");
+        return Flow::next;
+    }
+    if (req_lora && geni && runtime_.o.video_pad_id >= 0 &&
+        std::find(ids.begin(), ids.end(), runtime_.o.video_pad_id) != ids.end()) {
+        std::printf("ERR lora: video input is unsupported\n");
         return Flow::next;
     }
     if (!runtime_.o.lora_root.empty()) {

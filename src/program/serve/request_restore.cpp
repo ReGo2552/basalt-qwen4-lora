@@ -77,7 +77,7 @@ Flow Request::restore() {
     // for the request (the solo one is put back after it)
     slot_b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     const bool scoped = !runtime_.o.lora_root.empty();
-    // Batch slots do not carry a generation. LoRA uses GEN on the solo session only.
+    // Batch slots do not carry a generation. LoRA uses the solo session only.
     if (scoped && slot_b >= 0) {
         std::printf("ERR runtime LoRA requires the solo session\n");
         return Flow::error;

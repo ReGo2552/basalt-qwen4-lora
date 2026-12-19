@@ -20,7 +20,8 @@ Basalt applies low-rank deltas in memory across all four module families of `Qwe
 **Requirements and limits:**
 - Target model: `Qwen4-35B-A3B`, single GPU, expert pool enabled (do not pass `--no-pool`), uniform native `NVFP4` or `MXFP8` experts on every routed target layer.
 - Standard PEFT LoRA only (no DoRA, rsLoRA, adapter bias, vision targets, or `lm_head`).
-- One active text request at a time (`--max-running 1`); additional requests queue.
+- One active request at a time (`--max-running 1`); additional requests queue.
+- Image input works on `/v1/chat/completions` with vision enabled. The adapter applies to the language model. Video input with an adapter is unsupported.
 - Memory bounds: configurable `1-105 MiB` VRAM for ordinary factors (`--lora-vram-mib`, default `105`; use `--lora-vram-mib 4` for `OpenUncensored`/`nchapman` to free ~100 MiB VRAM / ~197 expert slots on 8 GB GPUs), up to `8` loaded generations and `512 MiB` combined host FP32 factors, and one shared `160 MiB` mapped host window (`cudaHostAllocMapped`) for the active routed adapter.
 
 ### Prefix caching with runtime LoRA

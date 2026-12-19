@@ -33,8 +33,8 @@ class ChatRoutes:
 
     def _openai(self, req):
         messages, tools, kw = openai_to_messages(req)
-        if self.lora_binding is not None and media_of(messages):
-            raise ValueError("LoRA requests support text only")
+        if self.lora_binding is not None and any(item["type"] == "video" for item in media_of(messages)):
+            raise ValueError("LoRA requests do not support video")
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
         check_format(req.get("response_format"))
         self.svc.require_grammar(req.get("response_format"))
